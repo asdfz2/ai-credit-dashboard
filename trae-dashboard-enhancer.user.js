@@ -3,7 +3,7 @@
 // @namespace    https://github.com/asdfz2/Trae_Qwen-dashboard-enhancer
 //               ↑ namespace 刻意不跟随仓库名：脚本管理器以 namespace + name 识别脚本，
 //                 改掉它会让已安装用户出现新旧两个脚本并存。它只是个隐形标识，保持稳定即可。
-// @version      1.15.2
+// @version      1.16.0
 // @description  在 Trae、QwenWork、WorkBuddy 用量页面添加积分消耗总数、各模型积分消耗、产品/使用端分布、近 7 天趋势，并支持自选日期范围筛选统计
 // @author       asdfz2
 // @license      MIT
@@ -35,7 +35,7 @@
          * 0. 常量与通用工具
          * ================================================================== */
 
-        const VERSION = '1.15.2';
+        const VERSION = '1.16.0';
 
         // 需要排查问题时把 DEBUG 改成 true，控制台会输出完整流程日志
         const DEBUG = false;
@@ -154,10 +154,21 @@
             pageDelayMs: 300
         };
 
-        // 数组顺序是采集顺序，不等于时间顺序（第 1 页最新，自动翻页把更早的接在后面）。
-        // 上限截断必须先按时间排，否则 slice(-max) 丢掉的可能是较新的记录。
+        // 只取时间/ID 原值的轻量读取：统计、排序、区间过滤、合并索引每轮都要对全部
+        // 记录取一次，走 readSession 会为每条记录多分配一个完整对象并把所有字段都
+        // 算一遍。语义与 readSession 对应字段完全一致（同一别名顺序、同一空值规则）。
+        const recordTime = (s) => pick(s, FIELD.time);
+        const recordId = (s) => {
+            if (!s) return '';
+            for (let i = 0; i < FIELD.id.length; i++) {
+                const v = s[FIELD.id[i]];
+                if (v !== undefined && v !== null && v !== '') return String(v);
+            }
+            return '';
+        };
+
         const sessionTime = (s) => {
-            const ts = parseTime(readSession(s).time);
+            const ts = parseTime(recordTime(s));
             return ts > 0 ? ts : 0;
         };
 
@@ -165,8 +176,11 @@
             if (!Array.isArray(sessions) || sessions.length <= CONFIG.maxSessions) {
                 return { sessions: sessions, trimmed: false };
             }
-            sessions.sort((a, b) => sessionTime(a) - sessionTime(b));
-            return { sessions: sessions.slice(-CONFIG.maxSessions), trimmed: true };
+            // 先算一次时间戳再排（装饰-排序-去装饰）：比较器里反复解析时间是
+            // n log n 次，装饰后只解析 n 次。不再原地 sort 调用方的数组。
+            const decorated = sessions.map((s) => ({ s: s, ts: sessionTime(s) }));
+            decorated.sort((a, b) => a.ts - b.ts);
+            return { sessions: decorated.slice(-CONFIG.maxSessions).map((d) => d.s), trimmed: true };
         };
 
         /* ================================================================== *
@@ -302,6 +316,14 @@
                     end_time: endDay + ' 23:59:59'
                 }),
 
+                // 页面默认 20 条/页，脚本主动采集/补拉时抬到 100（每页间隔 300ms，
+                // 按 20/页翻 5000 条要 250 次）。服务端若钳小条数，computePagination
+                // 按第一页实际返回条数校正总页数，不会跳页；若直接拒绝大 page_size，
+                // 主动采集失败后既有回退链仍成立（点时间按钮 → 页面按自己口径发请求
+                // → 按页面请求体续翻）。服务端实际上限未经登录态确认。
+                preferredPageSize: 100,
+                preferredPageSizeField: 'page_size',
+
                 step: 'click-then-fetch'
             },
 
@@ -364,6 +386,14 @@
                 // 企业版 v2 用 nextPageToken 翻页，没有 total；只在 WorkBuddy 上启用，
                 // 避免其它平台请求体里恰好带 version: 2 时被误判
                 tokenPagination: true,
+
+                // 页面日期选择器把跨度钳在 31 天内（2026-12 版 handleDateRangeChange：
+                // 起止相差超过 31 天时截断到起始日 +31 天并提示）。区间补拉绕过选择器
+                // 直接调接口，若服务端同样限死，长区间会被整单拒绝，因此声明上限、
+                // 由 requestUsageRange() 按自然日分段拉取。服务端是否真的限死未经
+                // 登录态实测，但分段在两种情况下都正确：限死时能拉全，不限死时
+                // 只是多几次请求，结果按记录 ID 去重合并。
+                maxRangeDays: 31,
 
                 usageApi: (url) => !!url && url.indexOf('/billing/meter/get-user-request-usage') !== -1,
 
@@ -498,26 +528,53 @@
                 return this.cache;
             },
             /**
-             * 写入并返回成功状态。GM_setValue 在部分管理器（如 ScriptCat）上
-             * 返回 Promise；这里保留同步布尔值，同时把 Promise 归一成
-             * resolve(true) / resolve(false)，调用方按需 await。
-             * @returns {boolean|Promise<boolean>}
+             * 写入并返回成功状态（Promise<boolean>，等待方按需 await；不 await 的
+             * 调用方不受影响）。翻页采集时每页合并都会调 set()，逐页把整份存储
+             * 全量 stringify + 写 GM 是纯浪费（5000 条 × 25 页实测 25 次、9.3MB），
+             * 而且 ScriptCat 的异步写入逐页堆积本身也是丢更新的来源。这里做写合并：
+             * 内存副本立即更新（读路径语义不变），落盘由 1 秒窗口内的首次调用起定时
+             * 触发、写最新快照；窗口内再多调用也只排队等同一次写入。管理器返回
+             * Promise 时等待方在真正写完后才 resolve，失败 resolve(false)。
+             * 页面隐藏/关闭时 flushPending() 会立刻补写（见 init 的监听），
+             * 合并窗口只扩大「还没落盘」的时间到至多 1 秒，不扩大丢失面。
+             * @returns {Promise<boolean>}
              */
+            _dirty: false,
+            _flushTimer: null,
+            _waiters: [],
             set(store) {
                 this.cache = store;
+                this._dirty = true;
+                const done = new Promise((resolve) => { this._waiters.push(resolve); });
+                if (!this._flushTimer) {
+                    this._flushTimer = setTimeout(() => this.flushPending(), 1000);
+                }
+                return done;
+            },
+            flushPending() {
+                if (this._flushTimer) {
+                    clearTimeout(this._flushTimer);
+                    this._flushTimer = null;
+                }
+                const waiters = this._waiters;
+                this._waiters = [];
+                const settle = (ok) => { waiters.forEach((r) => r(ok)); return ok; };
+                if (!this._dirty) return Promise.resolve(settle(true));
+                this._dirty = false;
+                let result;
                 try {
-                    const result = GM_setValue(PLATFORM.storageKey, JSON.stringify(store));
-                    if (result && typeof result.then === 'function') {
-                        return result.then(() => true, (e) => {
-                            warn('本地数据写入失败:', e);
-                            return false;
-                        });
-                    }
-                    return true;
+                    result = GM_setValue(PLATFORM.storageKey, JSON.stringify(this.cache));
                 } catch (e) {
                     warn('本地数据写入失败:', e);
-                    return false;
+                    return Promise.resolve(settle(false));
                 }
+                if (result && typeof result.then === 'function') {
+                    return result.then(() => settle(true), (e) => {
+                        warn('本地数据写入失败:', e);
+                        return settle(false);
+                    });
+                }
+                return Promise.resolve(settle(true));
             },
             sessions() {
                 const s = this.get().usage_sessions;
@@ -675,7 +732,7 @@
             const kept = [];
             let skippedNoTime = 0;
             sessions.forEach((raw) => {
-                const ts = parseTime(readSession(raw).time);
+                const ts = parseTime(recordTime(raw));
                 if (ts <= 0) {
                     skippedNoTime++;
                     return;
@@ -703,13 +760,13 @@
             let minTs = Infinity;
             let maxTs = -Infinity;
             sessions.forEach((raw) => {
-                const ts = parseTime(readSession(raw).time);
+                const ts = parseTime(recordTime(raw));
                 if (ts <= 0) return;
                 if (ts < minTs) minTs = ts;
                 if (ts > maxTs) maxTs = ts;
             });
             if (minTs === Infinity) return null;
-            return { start: fmtDate(new Date(minTs)), end: fmtDate(new Date(maxTs)) };
+            return { start: dayKeyOfTs(minTs), end: dayKeyOfTs(maxTs) };
         }
 
         /* ================================================================== *
@@ -803,14 +860,14 @@
 
             const index = new Set();
             store.usage_sessions.forEach((s) => {
-                const id = readSession(s).id;
+                const id = recordId(s);
                 if (id) index.add(id);
             });
 
             let added = 0;
             backup.sessions.forEach((s) => {
                 if (!s || typeof s !== 'object') return;
-                const id = readSession(s).id;
+                const id = recordId(s);
                 if (!id || index.has(id)) return;
                 index.add(id);
                 store.usage_sessions.push(s);
@@ -963,6 +1020,26 @@
             return { mode: 'page', currentPage, pageSize, total: t, totalPages, discovery: t <= 0 };
         }
 
+        // 新归一记录是否真的改变了存量记录：只需比新记录的键（存量独有的键在
+        // Object.assign 合并前后不变）。对象型字段（如 Trae 的 usage_group_details）
+        // 按序列化比，其余按值比。旧实现「先 assign 再整体 stringify 两边」对每条
+        // 存量记录要付出两次序列化，翻页重采时几乎全是浪费。
+        function sessionChanged(prev, next) {
+            for (const k in next) {
+                if (!Object.prototype.hasOwnProperty.call(next, k)) continue;
+                const a = prev ? prev[k] : undefined;
+                const b = next[k];
+                if (a === b) continue;
+                if (a && b && typeof a === 'object' && typeof b === 'object') {
+                    try {
+                        if (JSON.stringify(a) === JSON.stringify(b)) continue;
+                    } catch (e) { /* 序列化失败按已变更处理 */ }
+                }
+                return true;
+            }
+            return false;
+        }
+
         /**
          * 合并一份用量响应。返回 { added, updated, parsed } 或 null（无法解析时）。
          * options.skipPagination 为真时不再触发翻页，避免翻页循环里递归翻页。
@@ -982,18 +1059,10 @@
             let updated = 0;
             let shouldWrite = false;
 
-            const recordsEqual = (a, b) => {
-                try {
-                    return JSON.stringify(a) === JSON.stringify(b);
-                } catch (e) {
-                    return false;
-                }
-            };
-
             if (parsed && parsed.records.length) {
                 const index = new Map();
                 store.usage_sessions.forEach((s, i) => {
-                    const id = readSession(s).id;
+                    const id = recordId(s);
                     if (id) index.set(id, i);
                 });
 
@@ -1007,7 +1076,7 @@
                         return;
                     }
                     if (!session) return;
-                    const id = readSession(session).id;
+                    const id = recordId(session);
                     if (!id) return;
                     const prev = index.get(id);
                     if (prev === undefined) {
@@ -1017,9 +1086,11 @@
                     } else {
                         // 同一会话的最新版本覆盖旧值。更新也要触发落盘与重绘，
                         // 否则 WorkBuddy 的 product 回填、Trae 的会话金额变化只会留在内存里。
-                        const next = Object.assign({}, store.usage_sessions[prev], session);
-                        if (!recordsEqual(next, store.usage_sessions[prev])) {
-                            store.usage_sessions[prev] = next;
+                        // 先只比新记录的键（存量独有的键在合并前后不变），没变就不分配
+                        // 新对象、也不整体序列化——重新采集时绝大多数记录就是没变的。
+                        const prevRec = store.usage_sessions[prev];
+                        if (sessionChanged(prevRec, session)) {
+                            store.usage_sessions[prev] = Object.assign({}, prevRec, session);
                             updated++;
                         }
                     }
@@ -1138,7 +1209,7 @@
                     // （上次翻页中断），后面仍可能有新数据。分页是否结束只由
                     // total / pageToken / 空页决定；自发现模式允许连续几页重复再停。
                     if (!tokenMode) {
-                        const pageSig = pageRecords.map((raw) => readSession(raw).id).join('|');
+                        const pageSig = pageRecords.map((raw) => recordId(raw)).join('|');
                         if (pageSig && pageSig === lastPageSig) {
                             log('接口返回了与上一页相同的数据，停止翻页');
                             break;
@@ -1376,7 +1447,9 @@
             // 企业版 v2 的 pageSize 由页面自己决定（常见 10/20/50）。v2 请求刻意保持原值：
             // 抬高 pageSize 在 v2 上没有收益，还可能被服务端拒绝；v1 从第 1 页开始则安全。
             const tokenV2 = PLATFORM.tokenPagination && num(body.version) === 2;
-            if (PLATFORM.preferredPageSize && !tokenV2) body.pageSize = PLATFORM.preferredPageSize;
+            if (PLATFORM.preferredPageSize && !tokenV2) {
+                body[PLATFORM.preferredPageSizeField || 'pageSize'] = PLATFORM.preferredPageSize;
+            }
             if (tokenV2) {
                 body.pageToken = '';
                 delete body.pageNum;
@@ -1481,6 +1554,32 @@
             return out;
         }
 
+        // 把 [startDay, endDay] 按自然日切成每段至多 maxDays 个日历日的闭区间。
+        // 段落互不重叠、首尾相接（下一段从上一段结束日的次日开始），拼起来正好是
+        // 原区间。一段按「31 个日历日」切比页面钳制的口径（起止相差 ≤31 天）还严一天，
+        // 多一次请求的成本远低于被服务端整单拒绝的风险。
+        function splitRangeDays(startDay, endDay, maxDays) {
+            const parseDay = (d) => {
+                const p = String(d || '').split('-').map(Number);
+                if (p.length !== 3 || p.some((n) => !Number.isFinite(n))) return null;
+                const date = new Date(p[0], p[1] - 1, p[2]);
+                return (date.getFullYear() === p[0] && date.getMonth() === p[1] - 1 &&
+                    date.getDate() === p[2]) ? date : null;
+            };
+            const start = parseDay(startDay);
+            const end = parseDay(endDay);
+            if (!start || !end || end < start || !(maxDays > 0)) return [[startDay, endDay]];
+            const chunks = [];
+            let cur = start;
+            while (cur <= end) {
+                const segEnd = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + maxDays - 1);
+                const last = segEnd > end ? end : segEnd;
+                chunks.push([fmtDate(cur), fmtDate(last)]);
+                cur = new Date(last.getFullYear(), last.getMonth(), last.getDate() + 1);
+            }
+            return chunks;
+        }
+
         /**
          * 按所选区间主动向接口取数（Trae / WorkBuddy）。
          * 面板默认只覆盖页面自身请求触及的范围（通常最近 30 天），不补拉的话，
@@ -1522,17 +1621,34 @@
             // 只替换起止与分页起点，其余参数沿用页面请求体（如 Trae 的 usage_type）。
             // WorkBuddy 的产品筛选（appTypes）在这里会被 prepareUsageBody 剥掉：
             // 面板是账号级口径，不能因为页面选了某个产品就把补拉限制在该产品内。
-            const injected = PLATFORM.rangeFields(startDay, endDay);
-            const body = prepareUsageBody(base, matchRequestShape(base, injected));
             const url = _lastApiRequest.url || PLATFORM.apiUrl;
 
-            // 记下这次真正发出去的参数形态，供「复制诊断信息」排查字段格式问题
-            _lastRangeRequest = { url: url, body: body };
-            log('按区间补拉:', url, body);
+            // 平台声明了 maxRangeDays（如 WorkBuddy 的 31 天）时按自然日分段 sequential 拉取：
+            // 每段单独走既有的「首屏请求 + 自动翻页」，段与段之间等翻页收敛再发下一段，
+            // 避免多段并发翻页时分页签名互相干扰；某一段失败即停，状态行如实说明。
+            // 没有声明上限的平台保持单次请求，行为与此前完全一致。
+            const chunks = PLATFORM.maxRangeDays
+                ? splitRangeDays(startDay, endDay, PLATFORM.maxRangeDays)
+                : [[startDay, endDay]];
             _rangeHint = { active: true, text: '正在拉取 ' + startDay + ' ~ ' + endDay + ' 的分页数据…' };
             renderDashboard(true);
-            const res = await postUsageRequest(url, body);
-            await waitForPaging();
+            const res = { ok: true, reason: '', added: 0, updated: 0 };
+            for (const chunk of chunks) {
+                const injected = PLATFORM.rangeFields(chunk[0], chunk[1]);
+                const body = prepareUsageBody(base, matchRequestShape(base, injected));
+                // 记下这次真正发出去的参数形态，供「复制诊断信息」排查字段格式问题
+                _lastRangeRequest = { url: url, body: body };
+                log('按区间补拉:', url, body);
+                const part = await postUsageRequest(url, body);
+                await waitForPaging();
+                if (!part.ok) {
+                    res.ok = false;
+                    res.reason = part.reason;
+                    break;
+                }
+                res.added += part.added || 0;
+                res.updated += part.updated || 0;
+            }
 
             // 区间内本来就没有记录与补到了新数据是两回事，文案要分开：
             // 前者是「这段时间没消耗」，后者才是「数据已到位」
@@ -1637,7 +1753,12 @@
             for (const el of old) {
                 if (qwenworkTabText(el) === '已使用') return el;
             }
-            const all = document.querySelectorAll('*');
+            // 全页扫子节点只在拿不到任何地标时才做：有「积分历史」标题就限定在它的
+            // section 里找（旧页面没有该标题时退到 main），避免在整页数千节点上反复扫
+            const headingEl = document.getElementById('usage-history-heading');
+            const scope = (headingEl && (headingEl.closest('section') || headingEl.parentElement)) ||
+                document.querySelector('main') || document;
+            const all = scope.querySelectorAll('*');
             for (const el of all) {
                 if (el.children.length === 0 && qwenworkTabText(el) === '已使用') {
                     return el.closest('[role="tab"]') || el.closest('button') || el;
@@ -1914,7 +2035,7 @@
             });
             if (migrated) store.usage_sessions = kept;
 
-            const seen = new Set(store.usage_sessions.map((s) => readSession(s).id));
+            const seen = new Set(store.usage_sessions.map((s) => recordId(s)));
             let added = 0;
             records.forEach((r) => {
                 if (seen.has(r.session_id)) return;
@@ -1952,7 +2073,7 @@
             const deadline = Date.now() + timeoutMs;
             let records = [];
             while (Date.now() < deadline) {
-                await sleep(500);
+                await sleep(200);
                 const container = findQwenworkDataContainer();
                 if (container) {
                     records = parseRecordsFromQwenworkDOM(container);
@@ -2103,6 +2224,27 @@
             return records.length;
         }
 
+        // 当前页记录的内容签名（ID 串）。翻页等待与「内容是否已变」判断共用，
+        // 避免两处各算一遍。
+        function qwenworkPageSig(container) {
+            const c = container || findQwenworkDataContainer();
+            if (!c) return '';
+            return parseRecordsFromQwenworkDOM(c).map((r) => r.session_id).join('|');
+        }
+
+        // 翻页后等新页渲染：旧实现固定睡 1.5s（退回首页 1.2s / 0.9s），页面其实
+        // 几百毫秒就渲好。改为轮询签名，一变就走；签名取不到（容器还没出现）
+        // 继续等；超时按旧时长兜底，行为与原来一致。轮询解析的只是当前页行，开销小。
+        async function waitForQwenSigChange(prevSig, timeoutMs) {
+            const deadline = Date.now() + timeoutMs;
+            while (Date.now() < deadline) {
+                await sleep(150);
+                const sig = qwenworkPageSig(null);
+                if (sig && sig !== prevSig) return sig;
+            }
+            return '';
+        }
+
         async function fetchAllQwenworkPagesFromDOM() {
             let container = findQwenworkDataContainer();
             if (!container) {
@@ -2140,7 +2282,7 @@
                     warn('QwenWork: 翻页点击失败:', e);
                     break;
                 }
-                await sleep(1500);
+                await waitForQwenSigChange(lastSig, 1500);
 
                 container = findQwenworkDataContainer();
                 if (!container) {
@@ -2194,12 +2336,14 @@
             const nodes = pagination.querySelectorAll('button, a, [role="button"], li');
             for (const el of nodes) {
                 if (qwenworkTabText(el) !== '1') continue;
+                const prevSig = qwenworkPageSig(pagination.closest('section') ||
+                    findQwenworkDataContainer());
                 try {
                     el.click();
                 } catch (e) {
                     return;
                 }
-                await sleep(1200);
+                await waitForQwenSigChange(prevSig, 1200);
                 log('QwenWork: 分页已退回第 1 页');
                 return;
             }
@@ -2215,12 +2359,13 @@
                     prev.getAttribute('aria-disabled') === 'true') {
                     break;
                 }
+                const prevSig = qwenworkPageSig(null);
                 try {
                     prev.click();
                 } catch (e) {
                     return;
                 }
-                await sleep(900);
+                await waitForQwenSigChange(prevSig, 900);
             }
             log('QwenWork: 分页已退回第 1 页');
         }
@@ -2230,6 +2375,8 @@
             for (const el of candidates) {
                 const aria = (el.getAttribute('aria-label') || '').trim();
                 const text = (el.textContent || '').trim();
+                // 展开会话的「扣费明细」分页按钮叫「上一页明细」，不在主列表分页里，别误点
+                if ((aria + text).indexOf('明细') !== -1) continue;
                 if (aria === '上一页' || aria === 'Previous page' ||
                     text === '上一页' || text === '‹' || text === '<') {
                     return el;
@@ -2239,6 +2386,23 @@
         }
 
         function findPaginationContainer() {
+            // 先在「积分历史」section 内找主列表分页：展开的会话里还有一层「扣费明细」
+            // 分页（nav 的 aria-label 含「明细」），它在 DOM 里排在主分页之前，
+            // 全页 querySelector('nav[aria-label*="分页"]') 会先命中它——拿它当主
+            // 分页时 findNextPageButton 找不到精确的「下一页」按钮，翻页会被误判
+            // 成已到最后一页。所以优先认主分页自己的 aria-label「积分历史分页」，
+            // 其次认 section 内不带「明细」的分页 nav。
+            const section = findQwenworkHistorySection();
+            if (section) {
+                const scoped = section.querySelectorAll('nav[aria-label*="分页"], nav[aria-label*="page" i]');
+                let fallback = null;
+                for (const nav of scoped) {
+                    const label = nav.getAttribute('aria-label') || '';
+                    if (label.indexOf('积分历史分页') !== -1) return nav;
+                    if (label.indexOf('明细') === -1 && !fallback) fallback = nav;
+                }
+                if (fallback) return fallback;
+            }
             const selectors = [
                 '.ant-pagination',
                 '.el-pagination',
@@ -2246,8 +2410,10 @@
                 '[class*="pagination"]',
                 '[class*="Pagination"]',
                 'nav[aria-label="pagination"]',
-                'nav[aria-label*="分页"]',
-                'nav[aria-label*="page" i]',
+                // 主分页的 aria-label 是「积分历史分页」；带「明细」的是展开会话里的
+                // 扣费明细分页，用 :not 排除，避免全页首个命中落到明细分页上
+                'nav[aria-label*="分页"]:not([aria-label*="明细"])',
+                'nav[aria-label*="page" i]:not([aria-label*="明细"])',
                 'ul[class*="page"]',
                 'div[class*="page"]'
             ];
@@ -2258,6 +2424,7 @@
             const candidates = document.querySelectorAll('button, a, [role="button"], li, span');
             for (const el of candidates) {
                 const txt = el.textContent || '';
+                if (txt.indexOf('明细') !== -1) continue;
                 if (txt.includes('下一页') || (txt.includes('>') && txt.length < 10)) {
                     let parent = el.parentElement;
                     for (let d = 0; d < 5 && parent; d++) {
@@ -2273,6 +2440,8 @@
             const candidates = container.querySelectorAll('button, a, [role="button"], li');
             for (const el of candidates) {
                 const text = (el.textContent || '').trim();
+                // 「下一页明细」是展开会话里的扣费明细分页按钮，不翻主列表，跳过它
+                if (((el.getAttribute('aria-label') || '') + text).indexOf('明细') !== -1) continue;
                 if (el.getAttribute('aria-label') === 'Next page' ||
                     el.getAttribute('aria-label') === '下一页' ||
                     text === '下一页' || text === '>' || text === '›' || text === 'next') {
@@ -2310,6 +2479,14 @@
             return date;
         }
 
+        // 时间字符串解析缓存：同一批记录在每次渲染、区间过滤、排序时都会被反复解析
+        // （5000 条 × 多轮）。字符串不可变，按原文缓存结果最合适；表满整表清即可，
+        // 日期字符串高度重复，清掉的重算代价也只是一轮。
+        const _parseTimeCache = new Map();
+        // 最常见的 'YYYY-MM-DD HH:mm:ss' 手工解析：避开字符串归一化 + Date 字符串解析。
+        // 秒可省略；带时区后缀等其他形态仍走 Date 解析兜底。
+        const TIME_MANUAL_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/;
+
         function parseTime(raw) {
             if (typeof raw === 'number') {
                 if (raw > 946684800000) return raw;
@@ -2319,21 +2496,59 @@
             if (typeof raw === 'string') {
                 const text = raw.trim();
                 if (!text) return 0;
-                // 有些接口/历史数据把秒级或毫秒级时间戳存成字符串。
-                // 交给 new Date() 会被当成非法日期，导致整条记录失去日维度。
-                if (/^\d{10,13}$/.test(text)) return parseTime(Number(text));
-                // 只有日期时按本地自然日解析：new Date('YYYY-MM-DD') 会按 UTC，
-                // 在东八区之外可能落到前一天。
-                if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
-                    const day = parseLocalDateKey(text);
-                    return day ? day.getTime() : 0;
-                }
-                // 统一成 ISO 风格再交给 Date 解析，"2026-09-13 18:02:00" 在部分环境解析不稳
-                const normalized = text.replace(' ', 'T');
-                const ts = new Date(normalized).getTime();
-                return Number.isFinite(ts) ? ts : 0;
+                const cached = _parseTimeCache.get(text);
+                if (cached !== undefined) return cached;
+                const result = parseTimeUncached(text);
+                if (_parseTimeCache.size >= 16384) _parseTimeCache.clear();
+                _parseTimeCache.set(text, result);
+                return result;
             }
             return 0;
+        }
+
+        function parseTimeUncached(text) {
+            // 有些接口/历史数据把秒级或毫秒级时间戳存成字符串。
+            // 交给 new Date() 会被当成非法日期，导致整条记录失去日维度。
+            if (/^\d{10,13}$/.test(text)) return parseTime(Number(text));
+            // 只有日期时按本地自然日解析：new Date('YYYY-MM-DD') 会按 UTC，
+            // 在东八区之外可能落到前一天。
+            if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+                const day = parseLocalDateKey(text);
+                return day ? day.getTime() : 0;
+            }
+            const manual = text.match(TIME_MANUAL_RE);
+            if (manual) {
+                const y = +manual[1], mo = +manual[2], d = +manual[3];
+                const h = +manual[4], mi = +manual[5], sec = manual[6] ? +manual[6] : 0;
+                const date = new Date(y, mo - 1, d, h, mi, sec);
+                // 组件往返校验：拒绝 2026-02-30 这类会被 Date 滚动到别的日期的值，
+                // 与旧路径 new Date(...) 非法返回 0 的行为一致
+                if (date.getFullYear() === y && date.getMonth() === mo - 1 && date.getDate() === d &&
+                    date.getHours() === h && date.getMinutes() === mi && date.getSeconds() === sec) {
+                    return date.getTime();
+                }
+                return 0;
+            }
+            // 统一成 ISO 风格再交给 Date 解析，"2026-09-13 18:02:00" 在部分环境解析不稳
+            const normalized = text.replace(' ', 'T');
+            const ts = new Date(normalized).getTime();
+            return Number.isFinite(ts) ? ts : 0;
+        }
+
+        // 本地日期键缓存：统计轮次里同一天有成百上千条记录，逐条 new Date(ts) 再
+        // 格式化纯属浪费。键用本地零点时间戳（同一天恒定），表项以天计、天然有界。
+        const _dayKeyCache = new Map();
+        function dayKeyOfTs(ts) {
+            const d = new Date(ts);
+            d.setHours(0, 0, 0, 0);
+            const midnight = d.getTime();
+            let key = _dayKeyCache.get(midnight);
+            if (key === undefined) {
+                key = fmtDate(d);
+                if (_dayKeyCache.size >= 512) _dayKeyCache.clear();
+                _dayKeyCache.set(midnight, key);
+            }
+            return key;
         }
 
         /**
@@ -2467,6 +2682,8 @@
                 const cents = Math.round(s.credit * 100);
                 totalCents += cents;
                 const ts = parseTime(s.time);
+                // 当天日期键只算一次（带缓存），供未标注产品起止与按日聚合共用
+                const dateStr = ts > 0 ? dayKeyOfTs(ts) : '';
 
                 // 原样展示采集到的模型标识：'-' 就是页面给出的「未公布」，不改写成别的说法
                 const model = s.model || MODEL_PLACEHOLDER;
@@ -2514,15 +2731,13 @@
                         unlabeledProductCents += cents;
                         unlabeledProductCalls += 1;
                         if (ts > 0) {
-                            const day = fmtDate(new Date(ts));
-                            if (!unlabeledProductStart || day < unlabeledProductStart) unlabeledProductStart = day;
-                            if (!unlabeledProductEnd || day > unlabeledProductEnd) unlabeledProductEnd = day;
+                            if (!unlabeledProductStart || dateStr < unlabeledProductStart) unlabeledProductStart = dateStr;
+                            if (!unlabeledProductEnd || dateStr > unlabeledProductEnd) unlabeledProductEnd = dateStr;
                         }
                     }
                 }
 
                 if (ts > 0) {
-                    const dateStr = fmtDate(new Date(ts));
                     const d = dailyMap.get(dateStr) || { cents: 0, calls: 0 };
                     d.cents += cents;
                     d.calls += 1;
@@ -2667,6 +2882,11 @@
          * 8. 渲染
          * ================================================================== */
 
+        // 统计结果备忘：指纹未变时不要重跑区间过滤 + 全量统计。容器被 SPA 移除后
+        // 重建、或定时兜底渲染触发时尤其明显（旧实现每次都要先过滤一遍才发现
+        // 指纹没变）。force 调用（用户点区间/恢复备份等）绕过备忘重算。
+        let _statsMemo = null;
+
         function renderDashboard(force) {
             // SPA 切到其它页面后不再显示面板（数据仍在后台采集，回到用量页会自动恢复）
             if (!isOnUsagePage()) {
@@ -2684,17 +2904,28 @@
 
             refreshRollingRange();
             const allSessions = Array.isArray(store.usage_sessions) ? store.usage_sessions : [];
-            const filtered = applyRange(allSessions, _range);
             // 指纹必须含区间：切换区间时记录条数可能不变（例如两个都不含数据的区间）。
             // 还要含当前本地日期：跨午夜后今日/近 7 天/本月会变化，但条数和
             // lastUpdate 都可能没变，不含日期就会永远停在昨天的数字。
-            const key = PLATFORM.id + ':' + filtered.sessions.length + ':' +
+            // 指纹在过滤之前算（全量条数 + lastUpdate + 日期 + 区间签名）：合并写入
+            // 统一更新 meta.lastUpdate、恢复备份走 force 重绘，所以指纹不变时统计
+            // 输入必然不变——不必先过滤一遍才发现没变。
+            const key = PLATFORM.id + ':' + allSessions.length + ':' +
                 ((store.meta && store.meta.lastUpdate) || 0) + ':' + fmtDate(new Date()) +
                 ':' + rangeSignature();
             if (!force && container.dataset.renderKey === key) return;
             container.dataset.renderKey = key;
 
-            const stats = computeStats(filtered.sessions, store, _range);
+            let filtered;
+            let stats;
+            if (!force && _statsMemo && _statsMemo.key === key) {
+                filtered = _statsMemo.filtered;
+                stats = _statsMemo.stats;
+            } else {
+                filtered = applyRange(allSessions, _range);
+                stats = computeStats(filtered.sessions, store, _range);
+                _statsMemo = { key: key, filtered: filtered, stats: stats };
+            }
 
             const trendTitle = stats.rangeActive
                 ? '积分消耗趋势（' + stats.rangeText + '）'
@@ -3273,11 +3504,12 @@
             return rounded.toFixed(2);
         }
 
+        // 复用同一个转义节点：escapeHtml 只同步读写、无重入，逐次 createElement 纯浪费
+        const _escapeDiv = document.createElement('div');
         function escapeHtml(str) {
             if (str === undefined || str === null) return '';
-            const div = document.createElement('div');
-            div.textContent = String(str);
-            return div.innerHTML;
+            _escapeDiv.textContent = String(str);
+            return _escapeDiv.innerHTML;
         }
 
         // escapeHtml 走 textContent，不会转义双引号；属性值必须再用它包一层，
@@ -4004,7 +4236,14 @@
         }
 
         function observePageChanges() {
-            const observer = new MutationObserver(() => {
+            // SPA 首屏渲染时 DOM 变更每秒可达上千批，逐批回调里做挂载校正（未落位时
+            // 是全量 querySelector）会持续占用主线程。合并到动画帧至多每帧一次；
+            // 未落位时的挂载检查再限频到 250ms 一次——晚一两百毫秒落位肉眼无感，
+            // 换来突发期挂载查询从「每批两次」降到个位数。后台标签页 rAF 会被
+            // 暂停，用 300ms 定时器兜底，两者先到先得，标志位防重复执行。
+            let scheduled = false;
+            let lastMountCheck = 0;
+            const check = () => {
                 // 路由切换的第一时间就处理：不在用量页则移除面板，也不重建
                 if (!isOnUsagePage()) {
                     removePanel();
@@ -4015,9 +4254,26 @@
                     renderDashboard();
                     return;
                 }
-                // 挂载点可能在首帧之后才出现，落位之前顺手校正（落位后立即返回，开销可忽略）
+                // 挂载点可能在首帧之后才出现，落位之前顺手校正（落位后立即返回）
+                if (!_mountSettled) {
+                    const now = Date.now();
+                    if (now - lastMountCheck < 250) return;
+                    lastMountCheck = now;
+                }
                 ensureMount(panel);
-            });
+            };
+            const schedule = () => {
+                if (scheduled) return;
+                scheduled = true;
+                const run = () => {
+                    if (!scheduled) return;
+                    scheduled = false;
+                    check();
+                };
+                if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+                setTimeout(run, 300);
+            };
+            const observer = new MutationObserver(schedule);
             const target = document.body || document.documentElement;
             if (target) {
                 observer.observe(target, { childList: true, subtree: true });
@@ -4029,6 +4285,14 @@
             loadRange();
             waitForDataAndRender();
             observePageChanges();
+
+            // 写合并的兜底：页面隐藏/关闭时把还没落盘的合并写入立刻刷掉，
+            // 否则关标签页那一刻的最后一批记录只停留在内存副本里
+            const flushOnHide = () => { DataStore.flushPending(); };
+            window.addEventListener('pagehide', flushOnHide);
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'hidden') flushOnHide();
+            });
 
             // 定时兜底：只有数据指纹变化或面板被移除时才会真正重绘
             setInterval(() => renderDashboard(), CONFIG.refreshInterval);

@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.16.0] - 2026-12-09
+
+### Changed（性能与健壮性）
+
+- **GM 存储写入合并**：翻页采集时每页合并都全量序列化整份存储并写一次 GM（5000 条 × 25 页实测 25 次写、9.3MB），在 ScriptCat 上还是逐页异步写堆积。`DataStore.set()` 改为内存副本立即更新、落盘按 1 秒窗口合并写最新快照，等待方（重置备份/恢复/清空）仍在真正写完后才 resolve，页面隐藏/关闭时经 `pagehide` / `visibilitychange` 立即补刷。同一 mock 下降到 6 次写、2.59MB。
+- **统计与渲染热路径优化**：`parseTime` 增加字符串结果缓存与 `YYYY-MM-DD HH:mm:ss` 手工快速解析（组件往返校验拒绝不存在的日期）；按日聚合改走本地零点日期键缓存，每条记录只算一次日期键；区间过滤/时间跨度/排序改走只取原值的轻量读取，不再为取一个时间字段分配整份归一化对象；`trimSessionsByTime` 改装饰-排序（时间戳只算 n 次）；渲染指纹改为过滤前计算且统计结果按指纹备忘——数据没变时连区间过滤 + 全量统计整轮都不跑（旧实现每次都要先过滤一遍才发现指纹没变）。5000 条下区间切换渲染实测平均约 10.9ms → 5.5ms。
+- **合并去重免分配**：存量索引改用轻量 ID 读取；「是否真的变更」改为只比新记录的键（对象字段按序列化比），未变更的存量记录不再 Object.assign + 两边整体 stringify。老路径下重新采集时绝大多数记录都要付这笔浪费。
+- **Trae 主动采集抬大页长**：页面默认 `page_size=20`，脚本主动采集与补拉改为 100（平台适配表新增 `preferredPageSizeField` 泛化支持，WorkBuddy 仍是 `pageSize=200`）。服务端若钳小，`computePagination` 按第一页实际返回条数校正总页数不会跳页；若直接拒绝大 `page_size`，既有回退链（点时间按钮 → 页面按自己口径请求 → 按页面请求体续翻）仍成立。服务端实际上限未经登录态确认，mock 已验证钳制到 50 时 120 条全量采齐。
+- **QwenWork 翻页等待改为签名轮询**：旧实现固定睡 1500ms/1200ms/900ms 等渲染，页面其实几百毫秒就绪。改为轮询当前页记录签名，一变就走，超时仍按旧时长兜底；等数据出现的轮询间隔 500ms → 200ms；找「已使用」入口的兜底全页扫描限定在「积分历史」section（无该标题时退 `main`）。
+- **DOM 监听节流**：`MutationObserver` 回调合并到动画帧（后台标签页用 300ms 定时器兜底），未落位时挂载点检查限频 250ms 一次。未落位期间的 2 秒 DOM 突发下，挂载点查询从 88 次降到 22 次。
+
+### Note（1.16.0）
+
+- 保留每页 300ms 的翻页间隔（对服务端的礼貌节奏），端到端墙钟主要由它决定；本次优化削的是 CPU、序列化与写入量，不是把间隔压没。5000 条 mock 翻页合并：写入次数 25 → 6、写入字节 9.34MB → 2.59MB，墙钟基本不变（约 10s，其中 7.2s 是有意保留的页间隔）。
+- 用 Playwright + 本地 mock 跑了三组回归共 26 项断言全部通过：既有 15 项（三平台冒烟、WorkBuddy 31 天分段、QwenWork 分页容器，并含新旧对照）、专项 11 项（写合并在 `pagehide` 时立即刷盘、重置流程在合并写下备份完整且不挂起、Trae `page_size=100` 在服务端钳制到 50 时全量采齐、未变更记录不再误报告警更新且金额变化后总量正确刷新到 1320.00）。`node --check` 通过。
+- 未在真实登录页运行；Trae 服务端对 `page_size` 的实际上限、WorkBuddy 服务端是否真的拒绝长区间仍需登录态确认（见 COMPATIBILITY-2026-12-09.md §5）。
+
+### Fixed
+
+- **WorkBuddy 长区间补拉可能整单失败**：2026-12 版页面把日期跨度钳在 31 天内（起止相差超过 31 天时截断并提示「日期范围不能超过 31 天」）。脚本的区间补拉绕过页面选择器直接调接口，选超过 31 天的自定义区间时会发一整单长区间请求——若服务端同样限死，会被整单拒绝，只留下「区间补拉失败」的状态行、区间内仍是本地存量。现在 WorkBuddy 适配表声明 `maxRangeDays: 31`，`requestUsageRange()` 按自然日分段 sequential 拉取（每段至多 31 个日历日，某段失败即停并在状态行说明），结果仍按记录 ID 去重合并；未声明上限的平台（Trae）行为不变。服务端是否真的对长区间拒绝未经登录态实测，分段在放行时只是多几次请求。
+- **QwenWork 翻页可能误认展开会话的扣费明细分页**：展开某个会话后，其「扣费明细」分页（按钮「上一页明细 / 下一页明细」）在 DOM 里排在主列表分页之前，全页通用的 `nav[aria-label*="分页"]` 首命中会落到明细分页；明细按钮文案无法被精确匹配命中时，翻页循环会误判「已到最后一页」并把采集标记为完整，后面的页再也补不回来。现在 `findPaginationContainer()` 优先在「积分历史」section 内认主分页（先精确认「积分历史分页」，再认不带「明细」的分页 nav），全页通用选择器也排除带「明细」的 nav；`findNextPageButton()` / `findPreviousPageButton()` 跳过文案含「明细」的候选按钮。
+
+### Changed
+
+- **复核 2026-12 三平台新构建，核心锚点未变**：Trae 的 `data-testid`（credits/legacy 两分支）、秒级 `start_time`/`end_time`、`page_size=20`、`page_num`、`usage_type:[7]` 与响应字段（`user_usage_group_by_sessions` / `credits_float` / `model_name` / `usage_time` / `usage_group_details` / `user_input_preview`）均未变；WorkBuddy 的 `main.plans-usage` / `main.credits-usage`、「积分概览 / 消耗明细」tab、v1/v2 用量接口与字段（`requestId` / `requestTime` / `credit` / `model` / `client` / `appType`）、`sessionStorage.profile-enterpriseId` 兜底均未变，v2 新增的 `timezone` 字段由脚本复用页面请求体原样保留；QwenWork 的 `#usage-history-heading`、tablist、原始流水视图（Radix `menuitemradio`）、默认 `transactions` 视图、响应式行结构与主分页文案均未变。本次只修上述两处边界风险，不改存储键与统计口径。详见 [docs/COMPATIBILITY-2026-12-09.md](docs/COMPATIBILITY-2026-12-09.md)。
+- **Trae `doubao_credits` 定性**：行级与模型组级新增的该字段只是同记录上的展示字段（豆包来源时供页面显示原豆包侧金额），实际扣费始终是 `credits_float`，面板按 `credits_float` 汇总与页面金额列同口径，无需扩展。回答了 2026-11-22 文档 §5 的待确认项。
+- WorkBuddy 的 `agentPurpose` 已不在新版包内，但脚本中的 `purpose` 字段从未被统计/渲染读取，字段消失零影响，不做处理。
+
+### Note
+
+- 用 Playwright + 本地 mock 跑了 15 项断言并全部通过，另加新旧对照各一例：WorkBuddy 45 天自定义区间在 mock 服务端「跨度 >31 天返回 400」时，新版分段（`09-01~10-01`、`10-02~10-15`）全量入库 45 条；v1.15.2 单次请求被拒、区间内 0 条。QwenWork 在明细分页排在主分页之前时，新版翻到第 2 页（5 条 / 12.00）且明细按钮零点击；v1.15.2 只采到第 1 页（3 条 / 7.50），复现了误判路径。`node --check` 通过。
+- 未在真实登录页运行；WorkBuddy 服务端是否真的拒绝长区间、QwenWork 真实展开态的采集完整性仍需线上复核。
+
 ## [1.15.2] - 2026-11-22
 
 ### Fixed
