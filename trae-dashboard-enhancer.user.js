@@ -3,7 +3,7 @@
 // @namespace    https://github.com/asdfz2/Trae_Qwen-dashboard-enhancer
 //               ↑ namespace 刻意不跟随仓库名：脚本管理器以 namespace + name 识别脚本，
 //                 改掉它会让已安装用户出现新旧两个脚本并存。它只是个隐形标识，保持稳定即可。
-// @version      1.16.0
+// @version      1.16.1
 // @description  在 Trae、QwenWork、WorkBuddy 用量页面添加积分消耗总数、各模型积分消耗、产品/使用端分布、近 7 天趋势，并支持自选日期范围筛选统计
 // @author       asdfz2
 // @license      MIT
@@ -35,7 +35,7 @@
          * 0. 常量与通用工具
          * ================================================================== */
 
-        const VERSION = '1.16.0';
+        const VERSION = '1.16.1';
 
         // 需要排查问题时把 DEBUG 改成 true，控制台会输出完整流程日志
         const DEBUG = false;
@@ -316,13 +316,12 @@
                     end_time: endDay + ' 23:59:59'
                 }),
 
-                // 页面默认 20 条/页，脚本主动采集/补拉时抬到 100（每页间隔 300ms，
-                // 按 20/页翻 5000 条要 250 次）。服务端若钳小条数，computePagination
-                // 按第一页实际返回条数校正总页数，不会跳页；若直接拒绝大 page_size，
-                // 主动采集失败后既有回退链仍成立（点时间按钮 → 页面按自己口径发请求
-                // → 按页面请求体续翻）。服务端实际上限未经登录态确认。
-                preferredPageSize: 100,
-                preferredPageSizeField: 'page_size',
+                // 页长保持页面默认的 20：2026-12-11 登录态实测服务端拒绝 page_size=100
+                // （HTTP 400 / 业务码 9004），20 正常返回。即便有出错回退，Dec 版页面
+                // 已不再调用本接口（改用 query_user_usage_primary 聚合列表），拦截不到
+                // 页面响应、借不到请求头，回退链也救不回来——页长只能跟页面口径走。
+                // 本接口仍是逐条会话口径（与历史存量一致），主动拉取只带 cookie 即可
+                // （同日实测 200），不与 primary 的聚合口径混算。
 
                 step: 'click-then-fetch'
             },
