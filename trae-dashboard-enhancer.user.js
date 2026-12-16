@@ -3,7 +3,7 @@
 // @namespace    https://github.com/asdfz2/Trae_Qwen-dashboard-enhancer
 //               ↑ namespace 刻意不跟随仓库名：脚本管理器以 namespace + name 识别脚本，
 //                 改掉它会让已安装用户出现新旧两个脚本并存。它只是个隐形标识，保持稳定即可。
-// @version      1.16.1
+// @version      1.17.0
 // @description  在 Trae、QwenWork、WorkBuddy 用量页面添加积分消耗总数、各模型积分消耗、产品/使用端分布、近 7 天趋势，并支持自选日期范围筛选统计
 // @author       asdfz2
 // @license      MIT
@@ -35,7 +35,7 @@
          * 0. 常量与通用工具
          * ================================================================== */
 
-        const VERSION = '1.16.1';
+        const VERSION = '1.17.0';
 
         // 需要排查问题时把 DEBUG 改成 true，控制台会输出完整流程日志
         const DEBUG = false;
@@ -244,10 +244,16 @@
                     };
                 },
 
-                // Trae 原样保留接口返回的会话对象（兼容本地已有存量数据）。
-                // 其中 user_input_preview 是用户输入预览，面板从不展示，
-                // 由 privateFields 统一负责从新老数据中清除。
-                normalize: (raw) => raw,
+                // Trae 原样保留接口返回的会话对象（兼容本地已有存量数据），但
+                // user_input_preview 是用户输入预览，面板从不展示：在归一化时就删掉，
+                // 避免重新采集同一条记录时因「原始对象带该字段、本地已清除」而被误判为
+                // 有更新（privateFields 仍负责清理存量数据里的该字段）。
+                normalize: (raw) => {
+                    if (!raw || typeof raw !== 'object') return null;
+                    const session = Object.assign({}, raw);
+                    delete session.user_input_preview;
+                    return session;
+                },
                 privateFields: ['user_input_preview'],
 
                 extras(payload, store) {
@@ -284,7 +290,22 @@
 
                 defaultBody() {
                     const end = new Date();
-                    const start = new Date(end.getTime() - 29 * 86400000);
+                    // 首屏增量采集的起点：本地已有记录时从最近一条往前重叠 1 天，
+                    // 既覆盖同一会话的更新/跨日补记，也覆盖长时间未打开造成的缺口；
+                    // 一条记录都没有时退到最近 30 天（完整历史由历史明细补拉负责）。
+                    let startMs = end.getTime() - 29 * 86400000;
+                    try {
+                        const sessions = DataStore.sessions();
+                        let latest = 0;
+                        for (let i = 0; i < sessions.length; i++) {
+                            const ts = parseTime(recordTime(sessions[i]));
+                            if (ts > latest) latest = ts;
+                        }
+                        if (latest > 0) {
+                            startMs = Math.min(latest - 86400000, end.getTime() - 3600000);
+                        }
+                    } catch (e) { }
+                    const start = new Date(startMs);
                     // 2026-11 版页面把起止时间改成「秒级数字」直接放进请求体。
                     // 旧版这里发的是 'YYYY-MM-DD HH:mm:ss' 字符串；没有捕获到页面请求时
                     // （首屏、直接打开 #usage），字符串会被新版接口拒掉。
@@ -316,12 +337,29 @@
                     end_time: endDay + ' 23:59:59'
                 }),
 
-                // 页长保持页面默认的 20：2026-12-11 登录态实测服务端拒绝 page_size=100
-                // （HTTP 400 / 业务码 9004），20 正常返回。即便有出错回退，Dec 版页面
-                // 已不再调用本接口（改用 query_user_usage_primary 聚合列表），拦截不到
-                // 页面响应、借不到请求头，回退链也救不回来——页长只能跟页面口径走。
-                // 本接口仍是逐条会话口径（与历史存量一致），主动拉取只带 cookie 即可
-                // （同日实测 200），不与 primary 的聚合口径混算。
+                // 页长：2026-12-17 登录态实测 page_size=50 正常（全范围 688 条分 14 页取齐、
+                // 无重复），100 仍被服务端拒绝（400/9004）。历史与增量都从第 1 页发起，
+                // 用 50 可把 688 条历史从 35 页压到 14 页；页面自身请求不受影响。
+                preferredPageSize: 50,
+                preferredPageSizeField: 'page_size',
+                // 2026-12-11 起页面主列表改调 query_user_usage_primary（按项目聚合），
+                // 不再调用逐条老接口，拦截不到页面请求；首屏必须主动采集。
+                // 注意：不能复用页面自己发过的请求体（legacy 页签选的是另一段时间）。
+                ignoreCapturedBody: true,
+                autoSyncOnShow: true,
+                reloadLabel: '刷新数据',
+
+                // 历史逐条明细自动补齐（2026-12-17 新增）：老接口仍可取回全部历史
+                // （登录态实测 2024-01-01 起 200、688 条含 2026-12-11 之后记录），
+                // 页面底部「2026.12.11 之前的逐条明细」只是同接口的入口视图。
+                // 首次升级后或重置后自动拉一次全量，完成标记落在 meta 里；
+                // 之后每次打开只做增量采集。
+                historyBackfill: {
+                    metaKey: 'traeHistoryBackfill',
+                    version: 1,
+                    floorDay: '2024-01-01'
+                },
+                note: '统计口径：Trae 逐笔积分消耗记录（首次打开会自动补齐历史逐条明细，含 2026-12-11 之前的记录）。数据只存在本机浏览器。',
 
                 step: 'click-then-fetch'
             },
@@ -1383,12 +1421,19 @@
         // 本次页面会话里已经补拉过的区间。补拉成功（包括确实 0 条）后记下，
         // 避免反复点同一个区间反复打接口；失败不记，允许用户重试。
         const _rangeFetched = new Set();
+        // 历史逐条明细自动补齐的进度/结果提示（只放内存）与进行中任务句柄
+        let _historyHint = { active: false, text: '' };
+        let _historyRun = null;
+        // 页面可见后自动增量采集：定时器与每次页面加载只触发一次
+        let _autoSyncTimer = null;
+        let _autoSyncDone = false;
 
         // 用量接口的一次 POST 请求。主动采集与区间补拉共用，请求头复用页面自己发过的
         // 那一份（鉴权字段是现成的，脚本无从伪造）。
-        // 返回 { ok, reason, added, updated }：reason 是给用户看的一句话，只描述请求层面发生了什么
-        // （HTTP 状态、接口业务码、异常名），不带响应体——响应体里可能有用户输入。
-        async function postUsageRequest(url, body) {
+        // 返回 { ok, reason, added, updated, parsed }：reason 是给用户看的一句话，只描述请求层面
+        // 发生了什么（HTTP 状态、接口业务码、异常名），不带响应体——响应体里可能有用户输入。
+        // options.skipPagination=true 时不触发 mergePayload 的自动翻页，由调用方按页顺序驱动。
+        async function postUsageRequest(url, body, options) {
             const doFetch = _rawFetch || window.fetch.bind(window);
             const headers = usageRequestHeaders();
             try {
@@ -1410,12 +1455,14 @@
                         reason: '接口返回 code=' + (payload && payload.code !== undefined ? payload.code : '(无)')
                     };
                 }
-                const merged = mergePayload(url, payload, body);
+                const mergeOpts = (options && options.skipPagination) ? { skipPagination: true } : undefined;
+                const merged = mergePayload(url, payload, body, mergeOpts);
                 return {
                     ok: true,
                     reason: '',
                     added: merged ? merged.added : 0,
-                    updated: merged ? merged.updated : 0
+                    updated: merged ? merged.updated : 0,
+                    parsed: merged ? merged.parsed : null
                 };
             } catch (e) {
                 warn('用量请求异常:', e);
@@ -1497,8 +1544,11 @@
                 return { ok: true, skipped: true };
             }
 
-            // 优先复用页面自己发过的请求（参数与鉴权头都是现成的），否则用平台默认参数
-            const captured = (_lastApiRequest.url && _lastApiRequest.body &&
+            // 优先复用页面自己发过的请求（参数与鉴权头都是现成的），否则用平台默认参数。
+            // Trae 例外：页面只有在进入 legacy 明细视图时才调老接口，那个请求体只覆盖用户
+            // 当时选的日期段，复用会把增量采集缩到错误区间；Trae 固定用 defaultBody()。
+            const captured = (!PLATFORM.ignoreCapturedBody &&
+                _lastApiRequest.url && _lastApiRequest.body &&
                 Object.keys(_lastApiRequest.body).length) ? _lastApiRequest : null;
             const url = captured ? captured.url : PLATFORM.apiUrl;
             const base = captured ? captured.body : PLATFORM.defaultBody();
@@ -1512,7 +1562,7 @@
             const res = await postUsageRequest(url, body);
             // 先渲染第一页，再等分页跑完；否则大区间要等几十页才看得到数字
             renderDashboard();
-            if (res.ok && PLATFORM.bootstrapOnLoad) {
+            if (res.ok && (PLATFORM.bootstrapOnLoad || PLATFORM.autoSyncOnShow)) {
                 // 让自动翻页跑完再交回渲染，避免用户看到第一页就先下结论
                 await waitForPaging(30000);
             }
@@ -1673,6 +1723,171 @@
             return res.ok;
         }
 
+        /* ---------------- 历史逐条明细自动补齐 ---------------- */
+
+        // Trae 2026-12-11 改版后页面主列表改调 primary 聚合接口，逐条明细收进
+        // 底部「2026.12.11 之前的逐条明细」入口；老接口仍可取回全部历史。
+        // 首次加载或重置后自动拉一次全量（以总条数判定完整），完成标记写入 meta；
+        // 之后每次打开只做增量采集。
+        function historyBackfillDone() {
+            if (!PLATFORM.historyBackfill) return true;
+            try {
+                const st = DataStore.get().meta && DataStore.get().meta[PLATFORM.historyBackfill.metaKey];
+                return !!(st && st.done && st.version === PLATFORM.historyBackfill.version);
+            } catch (e) {
+                return false;
+            }
+        }
+
+        async function runHistoryBackfill() {
+            const cfg = PLATFORM.historyBackfill;
+            if (!cfg || !PLATFORM.apiUrl || !PLATFORM.rangeFields || !PLATFORM.defaultBody) return false;
+            if (historyBackfillDone()) return true;
+            if (_historyRun) return _historyRun;
+
+            _historyRun = (async () => {
+                const url = PLATFORM.apiUrl;
+                const startDay = cfg.floorDay;
+                const endDay = fmtDate(new Date());
+                const base = PLATFORM.defaultBody();
+                const injected = matchRequestShape(base, PLATFORM.rangeFields(startDay, endDay));
+                const firstBody = prepareUsageBody(base, injected);
+                const reqSize = num(firstBody.page_size || firstBody.pageSize) || 20;
+                const maxPages = Math.max(1, Math.ceil(CONFIG.maxSessions / reqSize));
+                let total = 0;
+                let fetched = 0;
+                let added = 0;
+                let updated = 0;
+                let complete = false;
+                let failReason = '';
+                let lastPageSig = '';
+
+                _historyHint = {
+                    active: true,
+                    text: '正在自动补齐历史逐条明细（' + startDay + ' ~ ' + endDay + '）…'
+                };
+                renderDashboard();
+
+                try {
+                    for (let page = 1; page <= maxPages; page++) {
+                        const body = PLATFORM.continueBody(firstBody, page);
+                        const res = await postUsageRequest(url, body, { skipPagination: true });
+                        if (!res.ok) {
+                            failReason = res.reason || '请求失败';
+                            break;
+                        }
+                        const parsed = res.parsed;
+                        if (!parsed) {
+                            failReason = '接口返回结构无法识别';
+                            break;
+                        }
+                        const recs = Array.isArray(parsed.records) ? parsed.records : [];
+                        const pageTotal = num(parsed.total);
+                        if (page === 1 || pageTotal > total) total = pageTotal;
+                        fetched += recs.length;
+                        added += res.added || 0;
+                        updated += res.updated || 0;
+
+                        _historyHint = {
+                            active: true,
+                            text: '正在自动补齐历史逐条明细… 已获取 ' + fetched +
+                                (total > 0 ? ' / ' + total : '') + ' 条，本地共 ' + DataStore.count() + ' 条'
+                        };
+                        renderDashboard();
+
+                        if (recs.length === 0) {
+                            complete = total === 0 || fetched >= Math.min(total, CONFIG.maxSessions);
+                            break;
+                        }
+                        // 接口返回重复页说明服务端忽略了 page_num，避免空转
+                        const pageSig = recs.map((raw) => recordId(raw)).join('|');
+                        if (pageSig && pageSig === lastPageSig) {
+                            complete = total > 0 && fetched >= Math.min(total, CONFIG.maxSessions);
+                            break;
+                        }
+                        lastPageSig = pageSig;
+
+                        if (total > 0 && fetched >= Math.min(total, CONFIG.maxSessions)) {
+                            complete = true;
+                            break;
+                        }
+                        if (total <= 0 && recs.length < reqSize) {
+                            complete = true;
+                            break;
+                        }
+                        await sleep(CONFIG.pageDelayMs);
+                    }
+                } catch (e) {
+                    failReason = '异常 ' + ((e && e.name) || '');
+                }
+
+                if (complete) {
+                    const store = DataStore.get();
+                    store.meta = Object.assign({}, store.meta, {
+                        platform: PLATFORM.id,
+                        [cfg.metaKey]: {
+                            version: cfg.version,
+                            done: true,
+                            from: startDay,
+                            through: endDay,
+                            total: total,
+                            at: Date.now()
+                        }
+                    });
+                    DataStore.set(store);
+                    const capped = total > CONFIG.maxSessions;
+                    _historyHint = {
+                        active: false,
+                        text: '历史逐条明细已补齐（' + startDay + ' ~ ' + endDay + '，' +
+                            (capped
+                                ? '超过 ' + CONFIG.maxSessions + ' 条上限，保留最新 ' + CONFIG.maxSessions + ' 条'
+                                : '共 ' + Math.min(total, CONFIG.maxSessions) + ' 条') +
+                            '）：本次新增 ' + added + ' 条、刷新 ' + updated + ' 条'
+                    };
+                    log('历史逐条明细补齐完成:', { total, fetched, added, updated });
+                    return true;
+                }
+                _historyHint = {
+                    active: false,
+                    text: '历史逐条明细自动补拉未完成（' + (failReason ||
+                        ('已获取 ' + fetched + (total > 0 ? ' / ' + total : '') + ' 条')) +
+                        '），下次打开会重试'
+                };
+                warn('历史逐条明细补拉未完成:', failReason || ('已获取 ' + fetched + ' / ' + total));
+                return false;
+            })().finally(() => {
+                _historyRun = null;
+                renderDashboard();
+            });
+            return _historyRun;
+        }
+
+        // 页面可见后自动做一次增量采集；Trae 老接口不再被页面调用，等不到拦截响应。
+        // 放到 renderDashboard 里调度：首次加载与 SPA 从其它 Tab 切到用量页都会触发。
+        function scheduleAutoSync() {
+            if (!PLATFORM.autoSyncOnShow || _autoSyncDone || _autoSyncTimer !== null) return;
+            if (!isOnUsagePage()) return;
+            _autoSyncTimer = setTimeout(async () => {
+                _autoSyncTimer = null;
+                if (_autoSyncDone || !isOnUsagePage()) return;
+                _autoSyncDone = true;
+                try {
+                    // 历史补齐尚未完成时，全量补拉本身就覆盖最新记录，不必先做一次增量采集
+                    const needHistory = !!(PLATFORM.historyBackfill && !historyBackfillDone());
+                    if (!needHistory) {
+                        await bootstrapPlatform({ force: true });
+                        while (_bootstrapInFlight) await sleep(200);
+                    } else {
+                        await waitForPaging(30000);
+                    }
+                    renderDashboard(true);
+                    if (PLATFORM.historyBackfill) await runHistoryBackfill();
+                } catch (e) {
+                    warn('自动采集初始化失败:', e);
+                }
+            }, 1200);
+        }
+
         // 所选区间是否超出本地数据覆盖范围，决定面板要不要提示「区间外没有数据」。
         // 能补拉的平台（有 rangeFields）不在这里提示——补拉结果由 _rangeHint 说明
         function rangeCoverage(range, sessions) {
@@ -1709,6 +1924,8 @@
             for (const sel of selectors) {
                 const buttons = document.querySelectorAll(sel);
                 for (const btn of buttons) {
+                    // 跳过脚本自己注入的面板按钮，避免把面板区间芯片当成页面入口点击
+                    if (btn.closest && btn.closest('#trae-enhancer-root')) continue;
                     const txt = (btn.textContent || '').trim();
                     if (txt.includes('30') || txt.includes('月') || txt.includes('近')) {
                         setTimeout(() => {
@@ -2896,6 +3113,8 @@
             const store = DataStore.get();
             const container = getOrCreateContainer();
             if (!container) return;
+            // 页面可见后触发一次自动增量采集（Trae；其它平台走各自的 bootstrapOnLoad）
+            scheduleAutoSync();
 
             // 正在输入日期时不重建：整块 innerHTML 重写会让输入框失焦，把用户敲到一半
             // 的日期打断。数据仍在后台合并，失焦或定时兜底重绘时补上
@@ -2906,12 +3125,15 @@
             // 指纹必须含区间：切换区间时记录条数可能不变（例如两个都不含数据的区间）。
             // 还要含当前本地日期：跨午夜后今日/近 7 天/本月会变化，但条数和
             // lastUpdate 都可能没变，不含日期就会永远停在昨天的数字。
+            // 也带上状态行文本：历史补拉进度/完成提示只改状态行，条数与 lastUpdate
+            // 不变时也要重绘（进度更新用非强制渲染，避免打断正在输入的日期）。
             // 指纹在过滤之前算（全量条数 + lastUpdate + 日期 + 区间签名）：合并写入
             // 统一更新 meta.lastUpdate、恢复备份走 force 重绘，所以指纹不变时统计
             // 输入必然不变——不必先过滤一遍才发现没变。
+            const hintKey = (_rangeHint.text || '') + '|' + (_historyHint.text || '');
             const key = PLATFORM.id + ':' + allSessions.length + ':' +
                 ((store.meta && store.meta.lastUpdate) || 0) + ':' + fmtDate(new Date()) +
-                ':' + rangeSignature();
+                ':' + rangeSignature() + ':' + hintKey;
             if (!force && container.dataset.renderKey === key) return;
             container.dataset.renderKey = key;
 
@@ -2980,17 +3202,23 @@
             const reloadBtn = container.querySelector('.tee-reload');
             if (reloadBtn) {
                 reloadBtn.addEventListener('click', async () => {
-                    // Trae / QwenWork 仍靠刷新页面重新触发页面请求；
-                    // WorkBuddy 新版页面刷新后停在「积分概览」，reload 不会发用量请求，
-                    // 因此这里直接向接口取一次数，按钮文案也改为「刷新数据」。
-                    if (!PLATFORM.bootstrapOnLoad) {
+                    // Trae / WorkBuddy 页面改版后都不再自动调逐条用量接口，
+                    // 「刷新数据」直接走脚本主动采集，避免刷新页面后仍停在旧数据。
+                    if (!PLATFORM.bootstrapOnLoad && !PLATFORM.autoSyncOnShow) {
                         window.location.reload();
                         return;
                     }
                     if (reloadBtn.disabled || _bootstrapInFlight) return;
                     reloadBtn.disabled = true;
                     reloadBtn.textContent = '刷新中…';
-                    const res = await bootstrapPlatform({ force: true });
+                    if (PLATFORM.autoSyncOnShow) {
+                        if (_autoSyncTimer) { clearTimeout(_autoSyncTimer); _autoSyncTimer = null; }
+                        _autoSyncDone = true;
+                    }
+                    const needHistory = !!(PLATFORM.historyBackfill && !historyBackfillDone());
+                    let res = null;
+                    if (!needHistory) res = await bootstrapPlatform({ force: true });
+                    if (PLATFORM.historyBackfill) await runHistoryBackfill();
                     if (!res || (!res.ok && res.reason !== '正在采集')) openUsageTab();
                     renderDashboard(true);
                 });
@@ -3030,6 +3258,11 @@
 
                     const sessionsBeforeClear = store.usage_sessions;
                     store.usage_sessions = [];
+                    // 清空用量记录时一并清掉历史补齐完成标记，让重置后的
+                    // 重新采集仍会自动补齐全部历史（否则只剩最近 30 天）。
+                    if (PLATFORM.historyBackfill && store.meta) {
+                        delete store.meta[PLATFORM.historyBackfill.metaKey];
+                    }
                     const cleared = await DataStore.set(store);
                     if (!cleared) {
                         // 没写进去就不算清空；把内存副本还原，避免页脚随后误报 0 条
@@ -3117,6 +3350,9 @@
          * 笼统写一句「会重新采集」等于没提示——用户会以为刷新一下就等于原样恢复。
          */
         function resetLossNote() {
+            if (PLATFORM.historyBackfill) {
+                return '注意：重置后会重新自动采集；历史逐条明细会通过平台的历史明细接口重新补齐（以服务端实际保留的记录为准）。';
+            }
             if (PLATFORM.rangeFields) {
                 return '注意：这不等于原样恢复。本地历史里早于平台保留窗口（页面默认请求范围约最近 7~30 天）的那部分，' +
                     '重新采集与补拉都取不回来，只能逐日重新积累。';
@@ -3145,6 +3381,7 @@
                     ' 条记录的时间无法解析，无法判断落在哪一天，未纳入区间统计');
             }
             if (_rangeHint.text) lines.push(_rangeHint.text);
+            if (_historyHint.text) lines.push(_historyHint.text);
             return lines;
         }
 
@@ -3360,6 +3597,9 @@
                 })(),
                 range: { preset: _range.preset, start: _range.start, end: _range.end },
                 rangeHint: _rangeHint.text,
+                historyHint: _historyHint.text,
+                historyBackfill: (PLATFORM.historyBackfill && store.meta &&
+                    store.meta[PLATFORM.historyBackfill.metaKey]) || null,
                 // 只导出参数形态与请求头的**名称**：请求头的值里是鉴权凭据，不能带出去
                 pageRequest: _lastApiRequest.url
                     ? {
