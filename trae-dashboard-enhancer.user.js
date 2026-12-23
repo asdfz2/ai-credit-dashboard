@@ -3,7 +3,7 @@
 // @namespace    https://github.com/asdfz2/Trae_Qwen-dashboard-enhancer
 //               ↑ namespace 刻意不跟随仓库名：脚本管理器以 namespace + name 识别脚本，
 //                 改掉它会让已安装用户出现新旧两个脚本并存。它只是个隐形标识，保持稳定即可。
-// @version      1.17.0
+// @version      1.17.1
 // @description  在 Trae、QwenWork、WorkBuddy 用量页面添加积分消耗总数、各模型积分消耗、产品/使用端分布、近 7 天趋势，并支持自选日期范围筛选统计
 // @author       asdfz2
 // @license      MIT
@@ -35,7 +35,7 @@
          * 0. 常量与通用工具
          * ================================================================== */
 
-        const VERSION = '1.17.0';
+        const VERSION = '1.17.1';
 
         // 需要排查问题时把 DEBUG 改成 true，控制台会输出完整流程日志
         const DEBUG = false;
@@ -359,7 +359,21 @@
                     version: 1,
                     floorDay: '2024-01-01'
                 },
-                note: '统计口径：Trae 逐笔积分消耗记录（首次打开会自动补齐历史逐条明细，含 2026-12-11 之前的记录）。数据只存在本机浏览器。',
+                // 2026-12-24 实测：老逐条接口仍返回 200 且含 2024-01-01 起全部旧历史，
+                // 但 2026-12-21 之后的新版用量不再出现在老接口里；新版按项目聚合接口
+                // 及明细接口才包含 2026-12-23 的最新记录。新版接口只支持 31 天窗口、
+                // 数据从 2026-12-11 开始，明细的 secondary_aggregation_id 与老接口
+                // session_id 同名，可据 ID 去重合并。
+                primarySync: {
+                    version: 1,
+                    metaKey: 'traePrimarySync',
+                    apiBase: 'https://api.trae.cn/trae/api/v1/pay/',
+                    floorDay: '2026-12-11',
+                    maxRangeDays: 31,
+                    pageSize: 20,
+                    maxPages: 50
+                },
+                note: '统计口径：Trae 逐笔积分消耗记录（历史逐条明细与新版用量明细自动补齐，含 2026-12-11 前后记录）。数据只存在本机浏览器。',
 
                 step: 'click-then-fetch'
             },
@@ -1083,7 +1097,8 @@
          */
         function mergePayload(url, payload, requestBody, options) {
             const opts = options || {};
-            if (!isSuccessPayload(payload)) {
+            const fromRecords = Array.isArray(opts.records);
+            if (!fromRecords && !isSuccessPayload(payload)) {
                 log('响应非成功状态，忽略:', payload && payload.code);
                 return null;
             }
@@ -1091,7 +1106,9 @@
             const store = DataStore.get();
             if (!Array.isArray(store.usage_sessions)) store.usage_sessions = [];
 
-            const parsed = PLATFORM.extract(payload);
+            const parsed = fromRecords
+                ? { records: opts.records, total: opts.records.length }
+                : PLATFORM.extract(payload);
             let added = 0;
             let updated = 0;
             let shouldWrite = false;
@@ -1137,7 +1154,9 @@
                 store.usage_sessions = trimmed.sessions;
             }
 
-            const extrasChanged = PLATFORM.extras ? PLATFORM.extras(payload, store) === true : false;
+            const extrasChanged = (!fromRecords && PLATFORM.extras)
+                ? PLATFORM.extras(payload, store) === true
+                : false;
 
             // 清理存量数据里由旧版本写入的私有字段
             let scrubbed = false;
@@ -1424,6 +1443,9 @@
         // 历史逐条明细自动补齐的进度/结果提示（只放内存）与进行中任务句柄
         let _historyHint = { active: false, text: '' };
         let _historyRun = null;
+        // 新版（2026-12-11 起）用量明细同步的提示与任务句柄
+        let _primaryHint = { active: false, text: '' };
+        let _primaryRun = null;
         // 页面可见后自动增量采集：定时器与每次页面加载只触发一次
         let _autoSyncTimer = null;
         let _autoSyncDone = false;
@@ -1882,10 +1904,292 @@
                     }
                     renderDashboard(true);
                     if (PLATFORM.historyBackfill) await runHistoryBackfill();
+                    if (PLATFORM.primarySync) await runTraePrimarySync();
                 } catch (e) {
                     warn('自动采集初始化失败:', e);
                 }
             }, 1200);
+        }
+
+        /* ---------------- 新版用量明细同步（2026-12-11 起） ---------------- */
+
+        // 2026-12-24 实测：老接口 query_user_usage_group_by_session 仍可取回
+        // 2026-12-11 之前的全部历史与部分 12-11~12-21 记录，但 12-23 的最新记录
+        // 只在项目聚合接口及其明细接口里。新版接口只接受 <=31 天窗口、数据从
+        // 2026-12-11 开始；明细的 secondary_aggregation_id 与老接口 session_id 相同，
+        // 因此可以直接按 ID 合并去重，不混用聚合行（primary 只用来枚举项目）。
+        async function traePrimaryPost(path, body) {
+            const cfg = PLATFORM.primarySync;
+            const doFetch = _rawFetch || window.fetch.bind(window);
+            let resp;
+            try {
+                resp = await doFetch(cfg.apiBase + path, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+            } catch (e) {
+                throw new Error('请求异常 ' + ((e && e.name) || ''));
+            }
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            let payload;
+            try {
+                payload = await resp.json();
+            } catch (e) {
+                throw new Error('响应非 JSON');
+            }
+            if (!payload || typeof payload !== 'object') throw new Error('响应结构无法识别');
+            if (payload.code !== undefined && payload.code !== 0) {
+                throw new Error('接口返回 code=' + payload.code);
+            }
+            return payload;
+        }
+
+        async function traeFetchPrimaryProjects(fromDay, toDay) {
+            const cfg = PLATFORM.primarySync;
+            const items = [];
+            const seen = new Set();
+            let cursor = '';
+            for (let page = 1; page <= cfg.maxPages; page++) {
+                const body = {
+                    start_date: fromDay,
+                    end_date: toDay,
+                    page_size: cfg.pageSize,
+                    page_num: 1,
+                    sort_order: 'desc'
+                };
+                if (cursor) body.cursor = cursor;
+                const data = await traePrimaryPost('query_user_usage_primary', body);
+                const list = Array.isArray(data.items) ? data.items : [];
+                list.forEach((it) => {
+                    if (!it || !it.primary_aggregation_id) return;
+                    const key = String(it.source_product) + ':' +
+                        String(it.primary_aggregation_type) + ':' + String(it.primary_aggregation_id);
+                    if (seen.has(key)) return;
+                    seen.add(key);
+                    items.push(it);
+                });
+                if (!data.has_more || !data.next_cursor) break;
+                const next = String(data.next_cursor);
+                if (next === cursor) break;
+                cursor = next;
+            }
+            return items;
+        }
+
+        async function traeFetchPrimaryDetails(project, fromDay, toDay) {
+            const cfg = PLATFORM.primarySync;
+            const base = {
+                source_product: project.source_product,
+                primary_aggregation_type: project.primary_aggregation_type,
+                primary_aggregation_id: project.primary_aggregation_id,
+                start_date: fromDay,
+                end_date: toDay,
+                page_size: cfg.pageSize,
+                page_num: 1
+            };
+            if (project.primary_row_key) base.primary_row_key = project.primary_row_key;
+            const map = new Map();
+            let cursor = '';
+            for (let page = 1; page <= cfg.maxPages; page++) {
+                const body = Object.assign({}, base);
+                if (cursor) body.cursor = cursor;
+                const data = await traePrimaryPost('query_user_usage_detail', body);
+                const list = Array.isArray(data.items) ? data.items : [];
+                list.forEach((it) => {
+                    if (it && it.secondary_aggregation_id) {
+                        map.set(String(it.secondary_aggregation_id), it);
+                    }
+                });
+                if (!data.has_more || !data.next_cursor) break;
+                const next = String(data.next_cursor);
+                if (next === cursor) break;
+                cursor = next;
+            }
+            return Array.from(map.values());
+        }
+
+        function traeProjectFallbackModel(project) {
+            const models = project && Array.isArray(project.models) ? project.models : [];
+            for (let i = 0; i < models.length; i++) {
+                const name = String((models[i] && (models[i].model_display_name || models[i].model)) || '').trim();
+                if (name) return name;
+            }
+            return '';
+        }
+
+        // 新版明细 -> 与老接口同形的逐条会话记录。不保存 secondary_display_name
+        // （它是用户输入/标题原文），也不保存 pricing_details 里的原始明细。
+        function traeDetailToRecord(item, fallbackModel) {
+            if (!item || !item.secondary_aggregation_id) return null;
+            const total = num(item.usage_amount);
+            const rawTs = num(item.first_occurred_at) || num(item.last_occurred_at);
+            const tsSec = rawTs > 1e12 ? Math.round(rawTs / 1000) : Math.round(rawTs);
+            const pricing = Array.isArray(item.pricing_details) ? item.pricing_details : [];
+            let namedModel = '';
+            const amounts = [];
+            pricing.forEach((p) => {
+                if (!p || typeof p !== 'object') return;
+                const model = String(p.user_selected_model_display_name || '').trim();
+                if (model && !namedModel) namedModel = model;
+                amounts.push({ model, amount: num(p.usage_amount) });
+            });
+            const defaultModel = namedModel || fallbackModel || '';
+            const groupMap = new Map();
+            amounts.forEach((g) => {
+                const model = g.model || defaultModel;
+                groupMap.set(model, (groupMap.get(model) || 0) + g.amount);
+            });
+            let groupList = Array.from(groupMap.entries()).map(([model, credit]) => ({ model, credit }));
+            if (!groupList.length) groupList = [{ model: defaultModel, credit: total }];
+            const groupSum = groupList.reduce((a, g) => a + g.credit, 0);
+            if (Math.abs(groupSum - total) > 0.0000005) {
+                groupList[0].credit += (total - groupSum);
+            }
+            const rec = {
+                session_id: String(item.secondary_aggregation_id),
+                credits_float: total,
+                amount_float: total,
+                usage_time: tsSec,
+                model_name: namedModel || defaultModel || '',
+                usage_group_details: groupList.map((g, i) => ({
+                    group_key: i === 0 ? 'default' : ('g' + i),
+                    credits_float: g.credit,
+                    amount_float: g.credit,
+                    model_display_name: g.model
+                })),
+                usage_source: 0
+            };
+            if (Array.isArray(item.billing_sources)) rec.billing_sources = item.billing_sources.slice();
+            return rec;
+        }
+
+        function mergeTraePrimaryRecords(records) {
+            const store = DataStore.get();
+            const sessions = Array.isArray(store.usage_sessions) ? store.usage_sessions : [];
+            const existing = new Map();
+            sessions.forEach((s) => {
+                const id = recordId(s);
+                if (id) existing.set(id, s);
+            });
+            const pending = [];
+            const seen = new Set();
+            records.forEach((rec) => {
+                if (!rec || !rec.session_id || seen.has(rec.session_id)) return;
+                seen.add(rec.session_id);
+                const prev = existing.get(rec.session_id);
+                if (prev) {
+                    const prevCredit = num(pick(prev, FIELD.credit));
+                    const prevTs = parseTime(pick(prev, FIELD.time));
+                    const newTs = rec.usage_time > 0 ? rec.usage_time * 1000 : 0;
+                    const sameAmount = Math.abs(prevCredit - rec.credits_float) < 0.0000005;
+                    const sameDay = prevTs > 0 && newTs > 0 &&
+                        dayKeyOfTs(prevTs) === dayKeyOfTs(newTs);
+                    // 老接口已有的同一条记录（金额与所在自然日都相同）保留旧的完整字段，
+                    // 不用新版明细里较少的字段回写，避免无意义的「刷新 N 条」
+                    if (sameAmount && sameDay) return;
+                }
+                pending.push(rec);
+            });
+            if (!pending.length) return { added: 0, updated: 0 };
+            const merged = mergePayload(PLATFORM.primarySync.apiBase + 'query_user_usage_detail',
+                null, null, { records: pending, skipPagination: true });
+            return merged ? { added: merged.added || 0, updated: merged.updated || 0 } : { added: 0, updated: 0 };
+        }
+
+        async function runTraePrimarySync() {
+            const cfg = PLATFORM.primarySync;
+            if (!cfg) return false;
+            if (_primaryRun) return _primaryRun;
+            _primaryRun = (async () => {
+                const store = DataStore.get();
+                const meta = store.meta && store.meta[cfg.metaKey];
+                const todayDay = fmtDate(new Date());
+                let startDay = cfg.floorDay;
+                if (meta && typeof meta.through === 'string') {
+                    const through = parseLocalDateKey(meta.through);
+                    if (through) {
+                        const prev = new Date(through.getTime() - 86400000);
+                        const start = fmtDate(prev);
+                        if (start > startDay) startDay = start;
+                    }
+                }
+                if (startDay > todayDay) startDay = todayDay;
+                const chunks = splitRangeDays(startDay, todayDay, cfg.maxRangeDays || 31);
+                let added = 0;
+                let updated = 0;
+                let fetched = 0;
+                let failed = '';
+                for (let c = 0; c < chunks.length; c++) {
+                    const fromDay = chunks[c][0];
+                    const toDay = chunks[c][1];
+                    _primaryHint = {
+                        active: true,
+                        text: '正在同步新版用量明细（' + fromDay + ' ~ ' + toDay + '）…'
+                    };
+                    renderDashboard();
+                    try {
+                        const projects = await traeFetchPrimaryProjects(fromDay, toDay);
+                        const records = [];
+                        let detailCount = 0;
+                        for (let i = 0; i < projects.length; i++) {
+                            const project = projects[i];
+                            const details = await traeFetchPrimaryDetails(project, fromDay, toDay);
+                            const fallback = traeProjectFallbackModel(project);
+                            details.forEach((it) => {
+                                const rec = traeDetailToRecord(it, fallback);
+                                if (rec) records.push(rec);
+                            });
+                            detailCount += details.length;
+                            if (projects.length > 1) {
+                                _primaryHint = {
+                                    active: true,
+                                    text: '正在同步新版用量明细（' + fromDay + ' ~ ' + toDay + '）… 已取 ' +
+                                        detailCount + ' 个会话'
+                                };
+                                renderDashboard();
+                            }
+                        }
+                        const merged = mergeTraePrimaryRecords(records);
+                        added += merged.added || 0;
+                        updated += merged.updated || 0;
+                        fetched += records.length;
+                        const cur = DataStore.get();
+                        cur.meta = Object.assign({}, cur.meta, {
+                            platform: PLATFORM.id,
+                            [cfg.metaKey]: { version: cfg.version, through: toDay, at: Date.now() }
+                        });
+                        DataStore.set(cur);
+                    } catch (e) {
+                        failed = (e && e.message) ? e.message : String(e);
+                        break;
+                    }
+                }
+                if (failed) {
+                    _primaryHint = {
+                        active: false,
+                        text: '新版用量明细同步失败（' + failed + '），下次打开或点「刷新数据」会重试'
+                    };
+                    warn('新版用量明细同步失败:', failed);
+                    return false;
+                }
+                if (added > 0 || updated > 0) {
+                    _primaryHint = {
+                        active: false,
+                        text: '新版用量明细已同步：新增 ' + added + ' 条、刷新 ' + updated +
+                            ' 条（共取 ' + fetched + ' 条会话明细），本地共 ' + DataStore.count() + ' 条'
+                    };
+                } else {
+                    _primaryHint = { active: false, text: '' };
+                }
+                log('新版用量明细同步完成:', { added: added, updated: updated, fetched: fetched });
+                return true;
+            })().finally(() => {
+                _primaryRun = null;
+                renderDashboard();
+            });
+            return _primaryRun;
         }
 
         // 所选区间是否超出本地数据覆盖范围，决定面板要不要提示「区间外没有数据」。
@@ -2787,30 +3091,35 @@
             return out.length ? out : null;
         }
 
+        // 统计内部统一用 1e-6 积分（micro credits）整数累加，仅在展示时按 2 位小数取整。
+        // 旧实现逐条先 Math.round(credit * 100) 到「分」再累加，会把 4 位小数的原始金额
+        // 先各自舍入：例如 11.3284 + 2.0872 + 21.8472 + 2.34 = 37.6028，逐条取整后变成
+        // 11.33 + 2.09 + 21.85 + 2.34 = 37.61，与官方页面的 37.60 差 0.01。
+        const CREDIT_SCALE = 1000000;
+
         /**
-         * 把会话总额（分）分配给各个模型分组。直接对每个 group 单独
-         * Math.round(credit*100) 会让「总额 = 各模型之和」在 0.005 这类
-         * 半分布上差 1 分；这里用最大余数法分配，保证分币级守恒。
+         * 把会话总额（微积分整数单位）分配给各个模型分组，按最大余数法分配，
+         * 保证「会话总额 = 各分组之和」在 1e-6 精度内守恒。
          */
-        function allocateGroupCents(groups, totalCents) {
-            const exact = groups.map((g) => num(g.credit) * 100);
-            const cents = exact.map((v) => Math.floor(v));
-            let remaining = totalCents - cents.reduce((a, b) => a + b, 0);
+        function allocateGroupUnits(groups, totalUnits) {
+            const exact = groups.map((g) => num(g.credit) * CREDIT_SCALE);
+            const units = exact.map((v) => Math.floor(v));
+            let remaining = totalUnits - units.reduce((a, b) => a + b, 0);
             const order = exact
                 .map((v, i) => ({ i: i, frac: v - Math.floor(v) }))
                 .sort((a, b) => b.frac - a.frac);
             for (let k = 0; remaining > 0 && k < order.length; k++) {
-                cents[order[k].i] += 1;
+                units[order[k].i] += 1;
                 remaining--;
             }
             let k = order.length - 1;
             while (remaining < 0 && k >= 0) {
-                cents[order[k].i] -= 1;
+                units[order[k].i] -= 1;
                 remaining++;
                 k--;
             }
-            if (remaining !== 0 && cents.length) cents[cents.length - 1] += remaining;
-            return cents;
+            if (remaining !== 0 && units.length) units[units.length - 1] += remaining;
+            return units;
         }
 
         // 趋势的按周聚合：长区间逐日柱子会挤成一团，合并进自然周（周一起始）后
@@ -2826,13 +3135,13 @@
                 const key = fmtDate(monday);
                 const existing = index.get(key);
                 if (existing) {
-                    existing.cents += d.cents;
+                    existing.units += d.units;
                     existing.calls += d.calls;
                     return;
                 }
                 const row = {
                     date: key,
-                    cents: d.cents,
+                    units: d.units,
                     calls: d.calls,
                     label: key.substring(5) + ' 周'
                 };
@@ -2859,44 +3168,44 @@
             const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
             monthStart.setHours(0, 0, 0, 0);
 
-            let totalCents = 0;
+            let totalUnits = 0;
             const modelMap = new Map();
             const productMap = new Map();
             const clientMap = new Map();
             const dailyMap = new Map();
             // 未分类聚合条目的下级明细：仅模型桶需要（模型桶本身就是模型维度，只能按详情细分）
             const modelChildMap = new Map();
-            let unlabeledProductCents = 0;
+            let unlabeledProductUnits = 0;
             let unlabeledProductCalls = 0;
             let unlabeledProductStart = '';
             let unlabeledProductEnd = '';
             let unparsedTime = 0;
 
-            const bumpChild = (outer, outerKey, innerKey, cents) => {
+            const bumpChild = (outer, outerKey, innerKey, units) => {
                 let inner = outer.get(outerKey);
                 if (!inner) {
                     inner = new Map();
                     outer.set(outerKey, inner);
                 }
-                const v = inner.get(innerKey) || { credits: 0, calls: 0 };
-                v.credits += cents;
+                const v = inner.get(innerKey) || { units: 0, calls: 0 };
+                v.units += units;
                 v.calls += 1;
                 inner.set(innerKey, v);
             };
 
-            const bumpModel = (name, cents) => {
-                const m = modelMap.get(name) || { credits: 0, calls: 0 };
-                m.credits += cents;
+            const bumpModel = (name, units) => {
+                const m = modelMap.get(name) || { units: 0, calls: 0 };
+                m.units += units;
                 m.calls += 1;
                 modelMap.set(name, m);
             };
 
             sessions.forEach((raw) => {
                 const s = readSession(raw);
-                // 金额一律按「分」（×100 取整）累加，避免浮点误差导致
-                // 「总数与各柱之和」「今日与趋势末柱」对不上（见 v1.5.2）
-                const cents = Math.round(s.credit * 100);
-                totalCents += cents;
+                // 以 1e-6 积分整数单位累加，既避免浮点噪声，也保留 4 位小数原始金额：
+                // 展示时总积分与官方 total_usage_amount 同样按 2 位小数四舍五入
+                const units = Math.round(s.credit * CREDIT_SCALE);
+                totalUnits += units;
                 const ts = parseTime(s.time);
                 // 当天日期键只算一次（带缓存），供未标注产品起止与按日聚合共用
                 const dateStr = ts > 0 ? dayKeyOfTs(ts) : '';
@@ -2908,26 +3217,26 @@
                 // 回退到会话级的模型名
                 const groups = readModelGroups(raw);
                 if (groups) {
-                    const groupCents = allocateGroupCents(groups, cents);
+                    const groupUnits = allocateGroupUnits(groups, units);
                     groups.forEach((g, i) => {
-                        const c = groupCents[i];
+                        const c = groupUnits[i];
                         bumpModel(g.name, c);
                         if (isFallbackLabel(g.name)) {
                             bumpChild(modelChildMap, g.name, s.detail || '（无详情）', c);
                         }
                     });
                 } else {
-                    bumpModel(model, cents);
+                    bumpModel(model, units);
                     // 模型名缺失或为「-」时，这个桶本身就是模型维度，展开时改用记录里的详情来细分
                     if (isFallbackLabel(model)) {
-                        bumpChild(modelChildMap, model, s.detail || '（无详情）', cents);
+                        bumpChild(modelChildMap, model, s.detail || '（无详情）', units);
                     }
                 }
 
                 if (s.client !== undefined) {
                     const clientLabel = s.client || '未知使用端';
-                    const c = clientMap.get(clientLabel) || { credits: 0, calls: 0 };
-                    c.credits += cents;
+                    const c = clientMap.get(clientLabel) || { units: 0, calls: 0 };
+                    c.units += units;
                     c.calls += 1;
                     clientMap.set(clientLabel, c);
                     // 使用端桶不再做下级细分：桶里的记录都带模型名，而模型已在
@@ -2939,12 +3248,12 @@
                 if (PLATFORM.productDimension) {
                     if (s.product) {
                         const label = productLabel(s.product);
-                        const p = productMap.get(label) || { credits: 0, calls: 0 };
-                        p.credits += cents;
+                        const p = productMap.get(label) || { units: 0, calls: 0 };
+                        p.units += units;
                         p.calls += 1;
                         productMap.set(label, p);
                     } else {
-                        unlabeledProductCents += cents;
+                        unlabeledProductUnits += units;
                         unlabeledProductCalls += 1;
                         if (ts > 0) {
                             if (!unlabeledProductStart || dateStr < unlabeledProductStart) unlabeledProductStart = dateStr;
@@ -2954,8 +3263,8 @@
                 }
 
                 if (ts > 0) {
-                    const d = dailyMap.get(dateStr) || { cents: 0, calls: 0 };
-                    d.cents += cents;
+                    const d = dailyMap.get(dateStr) || { units: 0, calls: 0 };
+                    d.units += units;
                     d.calls += 1;
                     dailyMap.set(dateStr, d);
                 } else {
@@ -2965,13 +3274,13 @@
 
             const toRows = (map, childMap) => Array.from(map.entries())
                 .map(([name, v]) => {
-                    const row = { name, credits: v.credits / 100, calls: v.calls };
+                    const row = { name, credits: v.units / CREDIT_SCALE, calls: v.calls };
                     const inner = childMap && childMap.get(name);
                     if (inner) {
                         row.children = Array.from(inner.entries())
                             .map(([childName, childValue]) => ({
                                 name: childName,
-                                credits: childValue.credits / 100,
+                                credits: childValue.units / CREDIT_SCALE,
                                 calls: childValue.calls
                             }))
                             .sort((a, b) => b.credits - a.credits);
@@ -2990,7 +3299,7 @@
             const omittedClientRows = allClientRows.filter((r) => isFallbackLabel(r.name));
             const unlabeledClient = omittedClientRows.length > 0
                 ? {
-                    credits: omittedClientRows.reduce((a, r) => a + Math.round(r.credits * 100), 0) / 100,
+                    credits: omittedClientRows.reduce((a, r) => a + r.credits, 0),
                     calls: omittedClientRows.reduce((a, r) => a + r.calls, 0)
                 }
                 : null;
@@ -3002,25 +3311,25 @@
             // 尚未升级到 Buddy One 的旧数据，不拿「未标注产品」去打扰用户
             const unlabeledProduct = (productMap.size > 0 && unlabeledProductCalls > 0)
                 ? {
-                    credits: unlabeledProductCents / 100,
+                    credits: unlabeledProductUnits / CREDIT_SCALE,
                     calls: unlabeledProductCalls,
                     start: unlabeledProductStart || null,
                     end: unlabeledProductEnd || null
                 }
                 : null;
 
-            let todayCents = 0;
-            let sevenDaysCents = 0;
-            let monthCents = 0;
+            let todayUnits = 0;
+            let sevenDaysUnits = 0;
+            let monthUnits = 0;
             const allDays = [];
 
             dailyMap.forEach((v, date) => {
                 const day = parseLocalDateKey(date);
                 if (!day) return;
-                allDays.push({ date, cents: v.cents, calls: v.calls });
-                if (date === todayStr) todayCents += v.cents;
-                if (day.getTime() >= sevenDaysStart.getTime()) sevenDaysCents += v.cents;
-                if (day.getTime() >= monthStart.getTime()) monthCents += v.cents;
+                allDays.push({ date, units: v.units, calls: v.calls });
+                if (date === todayStr) todayUnits += v.units;
+                if (day.getTime() >= sevenDaysStart.getTime()) sevenDaysUnits += v.units;
+                if (day.getTime() >= monthStart.getTime()) monthUnits += v.units;
             });
             allDays.sort((a, b) => a.date.localeCompare(b.date));
 
@@ -3045,7 +3354,7 @@
                     const tail = dates.slice(-7);
                     tail.forEach((date) => {
                         const v = dailyMap.get(date);
-                        dailyTrend.push({ date, cents: v.cents, calls: v.calls });
+                        dailyTrend.push({ date, units: v.units, calls: v.calls });
                     });
                     trendNote = '近 7 天没有消耗记录，以下为最近有消耗的 ' + tail.length +
                         ' 天（' + tail[0] + ' ~ ' + tail[tail.length - 1] + '）';
@@ -3071,11 +3380,11 @@
                 : '暂无数据，请先打开 ' + PLATFORM.label + ' 用量页并触发一次数据加载';
 
             return {
-                totalCredits: totalCents / 100,
+                totalCredits: totalUnits / CREDIT_SCALE,
                 totalSessions: sessions.length,
-                todayCredits: todayCents / 100,
-                sevenDaysCredits: sevenDaysCents / 100,
-                monthCredits: monthCents / 100,
+                todayCredits: todayUnits / CREDIT_SCALE,
+                sevenDaysCredits: sevenDaysUnits / CREDIT_SCALE,
+                monthCredits: monthUnits / CREDIT_SCALE,
                 entitlementCredits,
                 modelBreakdown,
                 productBreakdown,
@@ -3130,7 +3439,8 @@
             // 指纹在过滤之前算（全量条数 + lastUpdate + 日期 + 区间签名）：合并写入
             // 统一更新 meta.lastUpdate、恢复备份走 force 重绘，所以指纹不变时统计
             // 输入必然不变——不必先过滤一遍才发现没变。
-            const hintKey = (_rangeHint.text || '') + '|' + (_historyHint.text || '');
+            const hintKey = (_rangeHint.text || '') + '|' + (_historyHint.text || '') +
+                '|' + (_primaryHint.text || '');
             const key = PLATFORM.id + ':' + allSessions.length + ':' +
                 ((store.meta && store.meta.lastUpdate) || 0) + ':' + fmtDate(new Date()) +
                 ':' + rangeSignature() + ':' + hintKey;
@@ -3219,6 +3529,7 @@
                     let res = null;
                     if (!needHistory) res = await bootstrapPlatform({ force: true });
                     if (PLATFORM.historyBackfill) await runHistoryBackfill();
+                    if (PLATFORM.primarySync) await runTraePrimarySync();
                     if (!res || (!res.ok && res.reason !== '正在采集')) openUsageTab();
                     renderDashboard(true);
                 });
@@ -3258,10 +3569,13 @@
 
                     const sessionsBeforeClear = store.usage_sessions;
                     store.usage_sessions = [];
-                    // 清空用量记录时一并清掉历史补齐完成标记，让重置后的
-                    // 重新采集仍会自动补齐全部历史（否则只剩最近 30 天）。
+                    // 清空用量记录时一并清掉历史补齐与新版同步的完成/进度标记，
+                    // 让重置后的重新采集仍会自动补齐全部历史与新版逐条明细。
                     if (PLATFORM.historyBackfill && store.meta) {
                         delete store.meta[PLATFORM.historyBackfill.metaKey];
+                    }
+                    if (PLATFORM.primarySync && store.meta) {
+                        delete store.meta[PLATFORM.primarySync.metaKey];
                     }
                     const cleared = await DataStore.set(store);
                     if (!cleared) {
@@ -3351,7 +3665,7 @@
          */
         function resetLossNote() {
             if (PLATFORM.historyBackfill) {
-                return '注意：重置后会重新自动采集；历史逐条明细会通过平台的历史明细接口重新补齐（以服务端实际保留的记录为准）。';
+                return '注意：重置后会重新自动采集；历史逐条明细与新版用量明细会通过平台明细接口重新补齐（以服务端实际保留的记录为准）。';
             }
             if (PLATFORM.rangeFields) {
                 return '注意：这不等于原样恢复。本地历史里早于平台保留窗口（页面默认请求范围约最近 7~30 天）的那部分，' +
@@ -3382,6 +3696,7 @@
             }
             if (_rangeHint.text) lines.push(_rangeHint.text);
             if (_historyHint.text) lines.push(_historyHint.text);
+            if (_primaryHint.text) lines.push(_primaryHint.text);
             return lines;
         }
 
@@ -3598,8 +3913,11 @@
                 range: { preset: _range.preset, start: _range.start, end: _range.end },
                 rangeHint: _rangeHint.text,
                 historyHint: _historyHint.text,
+                primaryHint: _primaryHint.text,
                 historyBackfill: (PLATFORM.historyBackfill && store.meta &&
                     store.meta[PLATFORM.historyBackfill.metaKey]) || null,
+                primarySync: (PLATFORM.primarySync && store.meta &&
+                    store.meta[PLATFORM.primarySync.metaKey]) || null,
                 // 只导出参数形态与请求头的**名称**：请求头的值里是鉴权凭据，不能带出去
                 pageRequest: _lastApiRequest.url
                     ? {
@@ -3715,20 +4033,20 @@
                     ((_range.start || _range.end) ? '所选区间内没有按日消耗记录' : '暂无趋势数据') +
                     '</div>';
             }
-            const max = Math.max.apply(null, trend.map((d) => d.cents).concat([1]));
+            const max = Math.max.apply(null, trend.map((d) => d.units).concat([1]));
             // 柱子一多，柱顶的数值标签就会互相压住（标签是绝对定位、不换行的）：
             // 超过 12 根收起数值标签，数值改由悬停 title 提供；超过 20 根再隔柱隐去日期标签
             const classes = ['tee-trend'];
             if (trend.length > 12) classes.push('tee-trend-dense');
             if (trend.length > 20) classes.push('tee-trend-crowded');
             return '<div class="' + classes.join(' ') + '">' + trend.map((d) => {
-                const pct = Math.max((d.cents / max) * 100, 1).toFixed(1);
-                const valueText = formatNumber(d.cents / 100) + ' 积分 · ' + d.calls + ' 次';
+                const pct = Math.max((d.units / max) * 100, 1).toFixed(1);
+                const valueText = formatNumber(d.units / CREDIT_SCALE) + ' 积分 · ' + d.calls + ' 次';
                 return '' +
                     '<div class="tee-trend-col">' +
                     '<div class="tee-trend-bar" title="' + escapeAttr(d.date + '：' + valueText) +
                     '" style="height:' + pct + '%">' +
-                    '<span class="tee-trend-value">' + escapeHtml(formatNumber(d.cents / 100)) + '</span>' +
+                    '<span class="tee-trend-value">' + escapeHtml(formatNumber(d.units / CREDIT_SCALE)) + '</span>' +
                     '</div>' +
                     // 按周聚合时行内已带好标签（周起始日 + 「周」），不再退回按日的 MM-DD
                     '<div class="tee-trend-label">' + escapeHtml(d.label || d.date.substring(5)) + '</div>' +

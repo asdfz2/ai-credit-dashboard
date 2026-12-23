@@ -39,6 +39,7 @@ Tampermonkey 用户脚本，单文件、原生 JavaScript、无运行时依赖�
 | `ignoreCapturedBody` | 主动采集不复用页面捕获到的请求体（Trae：页面只有进 legacy 明细视图才调老接口，其请求体只覆盖当时选的日期段） |
 | `autoSyncOnShow` | 用量页可见后由 `scheduleAutoSync()` 自动做一次增量采集与历史补齐（Trae）；`bootstrapOnLoad` 仍用于 WorkBuddy 的首屏主动采集 |
 | `historyBackfill` | 历史明细自动补齐配置 `{ metaKey, version, floorDay }`；首次/重置后按 `floorDay` 到今天分页拉完整历史，完成后在 `meta[metaKey]` 记标记与覆盖范围 |
+| `primarySync` | 新版用量明细同步配置 `{ version, metaKey, apiBase, floorDay, maxRangeDays, pageSize, maxPages }`（Trae）；每次用量页可见自动用 `query_user_usage_primary` 游标枚举项目、`query_user_usage_detail` 游标取会话明细，按 ID 去重合并，进度写入 `meta[metaKey].through` |
 | `extras(payload, store)` | 平台特有的附加信息（如 Trae 的权益包） |
 | `postFetch()` | 首次采集方式。有此项则以它为主（QwenWork），否则走主动 API 采集 |
 | `reloadLabel` | 面板右上角刷新按钮文案（Trae / WorkBuddy 为「刷新数据」） |
@@ -63,6 +64,7 @@ Tampermonkey 用户脚本，单文件、原生 JavaScript、无运行时依赖�
 3. 历史逐条明细自动补齐：`meta.traeHistoryBackfill` 缺失（首次升级或重置）时，`runHistoryBackfill()` 以 `floorDay = 2024-01-01` 到今天构造一次全范围请求（`page_size=50`），按 `total` 顺序翻页到取齐（上限 `CONFIG.maxSessions = 5000` 条）并把 `{version, done, from, through, total, at}` 写回 `meta`；进度/完成/失败提示显示在区间状态行（内存态 `_historyHint`，不落盘）。失败不写标记，下次打开或点「刷新数据」重试；已有部分记录按 `session_id` 去重合并。
 4. 2026-12-17 登录态实测：`query_user_usage_group_by_session` 全历史 `2024-01-01 ~ 2026-12-17` 返回 200、`total=688`（覆盖 2026-07-31 ~ 2026-12-11，含 2026-12-11 之后的逐条记录），`page_size=50` 正常、100 仍被拒（400/9004）；新的 `query_user_usage_window`/`primary` 在超过近 3 个月时会返回 400/4001，因此历史只能从老接口取。
 5. `defaultBody()` 的 `start_time` / `end_time` 是秒级数字；区间补拉经 `matchRequestShape()` 跟随请求体形态转换。`triggerTimeRangeButtons()` 跳过面板自身按钮，避免把区间芯片当作页面时间按钮点击。
+6. 2026-12-24 实测旧逐条接口仍返回 200 但全量停在 2026-12-21（692 条），2026-12-23 的最新记录只在 `query_user_usage_primary` / `query_user_usage_detail`（数据从 2026-12-11 起、窗口上限 31 天、`primary` 与 `detail` 都用 `next_cursor` 翻页）。`runTraePrimarySync()` 每次自动同步 `max(2026-12-11, 上次 through 前 1 天) ~ 今天`（按 31 天分段），`traeDetailToRecord()` 把明细映射为与旧接口同形的会话记录（`session_id = secondary_aggregation_id`，与旧 `session_id` 相同；只保留金额/时间/模型分组，不保留 `secondary_display_name` / `pricing_details`），`mergeTraePrimaryRecords()` 跳过同 ID 同金额同自然日的旧记录，只合并新 ID 或金额变化的记录；`meta.traePrimarySync.through` 记录已完成到的日期，失败不写并显示原因供重试。
 
 ### QwenWork 路径
 
@@ -119,15 +121,16 @@ Tampermonkey 用户脚本，单文件、原生 JavaScript、无运行时依赖�
 ## 主要函数
 
 - `DataStore`：读写 `GM_getValue` / `GM_setValue`，按平台存储键隔离。
-- `mergePayload()`：解析、归一化、按记录 ID 去重合并、落盘，并在需要时触发自动翻页；已有记录被更新（字段真正变化）时同样落盘并刷新 `meta.lastUpdate`。
+- `mergePayload()`：解析、归一化、按记录 ID 去重合并、落盘，并在需要时触发自动翻页；已有记录被更新（字段真正变化）时同样落盘并刷新 `meta.lastUpdate`。可通过 `options.records` 直接合并已构造好的同形记录（新版明细同步复用同一条去重/上限/私有字段清理链路）。
 - `fetchAllPages()`：循环请求后续分页；同签名任务用内存中的 `_pagingInFlight` 集合防重入（该状态不落盘）。某一页全是本地已有记录时继续下一页，分页结束由 `total` / `pageToken` / 空页 / 重复页判定。
 - `computePagination()`：从请求体与响应推导当前页、每页条数与总页数；接口未给总条数时退化为「自发现翻页」。服务端若把 `pageSize` 钳小，按响应实际条数校正总页数。
 - `setupNetworkInterceptor()`：包装 `window.fetch` 与 `XMLHttpRequest.prototype`，只处理 `watchApi` 命中的请求；在脚本执行时安装，不等 DOMContentLoaded。
 - `readSession()`：把任意平台的记录对象映射为统一字段（`id / credit / time / model / client`），并在此完成数值转换。
-- `computeStats()`：模型与使用端维度按积分累加；模型分组按「最大余数法」分配分币，保证各模型之和等于会话总额；日期维度按「分」（×100 整数）累加进 `dailyMap`，再派生今日 / 近 7 天 / 本月 / 趋势，保证卡片与柱状图整数口径一致。选中区间时改走区间口径（总数、日均、区间内趋势，跨度过大时按周聚合）。
+- `computeStats()`：模型与使用端维度按积分累加；内部使用 `CREDIT_SCALE = 1e6` 的微积分整数（`Math.round(credit * 1e6)`）保留原始 4 位小数金额，只在展示时按 2 位小数四舍五入（逐条先取整到「分」会把 11.3284+2.0872+21.8472+2.34=37.6028 累成 37.61，与官方 37.60 差 0.01）；模型分组按「最大余数法」分配微积分单位（`allocateGroupUnits()`），保证各模型之和等于会话总额；日期维度按同一微积分单位累加进 `dailyMap`，再派生今日 / 近 7 天 / 本月 / 趋势。选中区间时改走区间口径（总数、日均、区间内趋势，跨度过大时按周聚合）。
 - `applyRange()` / `rangeWindow()` / `presetRange()` / `collectedSpan()`：区间筛选的一组——把 `null` 起止日转成时间窗并过滤记录、按 preset 标识重算滚动区间、给出本地已采集的日期范围（决定要不要补拉）。
 - `requestUsageRange()` / `matchRequestShape()` / `postUsageRequest()` / `waitForPaging()` / `rangeCoverage()`：按区间补拉的一组。`matchRequestShape()` 把 `rangeFields` 给的日期值换成页面请求体里同名字段的形态（数字秒 / 数字毫秒 / 字符串）；主动采集与区间补拉共用同一个 `postUsageRequest()`，它返回 `{ ok, reason, added, updated, parsed }`（`options.skipPagination` 为真时不触发自动翻页，供按页驱动的历史补齐使用）；`rangeCoverage()` 给没有接口或数据不在范围内的平台产出解释文案。
-- `runHistoryBackfill()` / `scheduleAutoSync()` / `historyBackfillDone()`：Trae 自动采集与历史补齐。`scheduleAutoSync()` 在用量页可见且每次页面会话未同步过时调度一次；未完成历史补齐时直接走全量历史拉取，否则先做增量采集再检查补齐标记。`runHistoryBackfill()` 顺序翻页、更新内存进度提示、按 `total`/上限判断完整后写 `meta.traeHistoryBackfill`；进度/完成/失败文案由 `rangeStatusLines()` 显示。
+- `runHistoryBackfill()` / `scheduleAutoSync()` / `historyBackfillDone()`：Trae 自动采集与历史补齐。`scheduleAutoSync()` 在用量页可见且每次页面会话未同步过时调度一次；未完成历史补齐时直接走全量历史拉取，否则先做增量采集再检查补齐标记。`runHistoryBackfill()` 顺序翻页、更新内存进度提示、按 `total`/上限判断完整后写 `meta.traeHistoryBackfill`；进度/完成/失败文案由 `rangeStatusLines()` 显示。`scheduleAutoSync()` 末尾与「刷新数据」按钮随后调用新版明细同步。
+- `runTraePrimarySync()` / `traeFetchPrimaryProjects()` / `traeFetchPrimaryDetails()` / `traeDetailToRecord()` / `mergeTraePrimaryRecords()`：新版用量明细同步的一组。`primary` 枚举项目、`detail` 取回逐条会话（都用游标翻页），转换为与旧接口同形的记录后按 `secondary_aggregation_id = session_id` 去重；没有变化时保留旧记录，只补齐新 ID 或更新金额变化；`meta.traePrimarySync.through` 记录已完成日期，失败保留提示由下次重试。
 - `rangeControl()` / `applyRangeChoice()` / `bindRangeEvents()` / `rangeStatusLines()`：区间控件的渲染与交互。芯片与「应用」都走 `applyRangeChoice()`——先本地筛选并强制重绘，再按需补拉，所以数字先出来、补到的数据随后并入。
 - `dateBound()` / `constrainRangeInput()` / `refreshRollingRange()`：起止互限与滚动区间刷新。前者渲染时写 `min` / `max` 属性，中者在每次 `input` 之后把另一侧顶进合法范围并刷新两侧的界，后者在跨日/跨月时按今天重算近 7 天 / 近 30 天 / 本月。
 - `aggregateByWeek()`：把按日序列合并为周一为周首的周序列，供跨度超过 31 天的区间用。
@@ -150,12 +153,13 @@ Tampermonkey 用户脚本，单文件、原生 JavaScript、无运行时依赖�
     "platform": "trae",
     "lastUpdate": 0,
     "lastUrl": "",
-    "traeHistoryBackfill": { "version": 1, "done": true, "from": "2024-01-01", "through": "2026-12-17", "total": 688, "at": 1797439354874 }
+    "traeHistoryBackfill": { "version": 1, "done": true, "from": "2024-01-01", "through": "2026-12-17", "total": 688, "at": 1797439354874 },
+    "traePrimarySync": { "version": 1, "through": "2026-12-24", "at": 1798042598267 }
   }
 }
 ```
 
-三个平台都只写 `usage_sessions` 与 `meta`（Trae 额外写 `entitlement` 与 `billing_status`，来自权益与账单接口；`meta.traeHistoryBackfill` 只在历史补齐完成后写入，重置时删除），都不保存原始响应体。
+三个平台都只写 `usage_sessions` 与 `meta`（Trae 额外写 `entitlement` 与 `billing_status`，来自权益与账单接口；`meta.traeHistoryBackfill` 与 `meta.traePrimarySync` 分别记录历史逐条补齐与新版明细同步进度，重置时删除），都不保存原始响应体。
 
 `DataStore` 在同一页面会话内**只读一次 GM 存储**，后续读写都走内存副本，`set()` 写穿到 GM 存储并返回成功状态。写入本身做合并（v1.16.0）：内存副本立即更新，落盘按 1 秒窗口写最新快照（翻页时每页一次全量序列化是纯浪费，5000 条 × 25 页实测从 25 次写/9.3MB 降到 6 次/2.6MB），等待方在真正写完后才 resolve；页面 `pagehide` / `visibilitychange` 隐藏时立刻刷盘，保证合并窗口不扩大到关页那一刻的丢失面（代价是崩溃时最多丢窗口内未刷盘的一批，记录可重新采集）。原因：Tampermonkey 的 `GM_setValue / GM_getValue` 是同步的，写后读立即可见；而 ScriptCat 的数据操作是**异步**的（写入经 IPC 落到 IndexedDB），同步的 `GM_getValue` 返回的缓存副本可能滞后于刚才的写入。没有这层缓存时，一次采集中连续多次「读 → 合并 → 写」会让后面的合并读到前面的合并之前的数据，同一批记录被当成新记录反复追加。`set()` 遇到返回 Promise 的管理器时会归一成 `resolve(true/false)`，需要撤销点的流程（重置、恢复备份）必须 `await` 后再继续。已知取舍：同一平台的两个标签页各自持有副本，后写入的会覆盖先写入的。
 
@@ -240,8 +244,8 @@ Tampermonkey 用户脚本，单文件、原生 JavaScript、无运行时依赖�
 
 面板页脚提供三个自救入口：
 
-- **重置本页数据**：清空当前平台的 `usage_sessions` 并刷新页面，采集流程会重新走一遍。对 Trae 来说，重置同时删除 `meta.traeHistoryBackfill` 标记，重载后 `autoSyncOnShow` 会重新通过逐条老接口自动补齐全部历史（以服务端实际保留为准）；WorkBuddy 的页面默认请求范围约最近 7~30 天，早于该窗口的本地历史只能靠区间补拉或逐日重新积累；QwenWork 不声明 `rangeFields`，脚本不做接口补拉，重置后只能取回此刻页面渲染出的记录。因此重置前会先把当前记录整份备份到 `<平台存储键>_backup`，作为这一次重置的撤销点；确认弹窗按平台分别说明会丢什么，而不是笼统写一句「会重新采集」。备份只保留最近一次，写入失败即中止重置——没有撤销点的清空不能放行。备份、清空都 `await` 写入结果后才 reload，兼容会返回 Promise 的脚本管理器。
-  - **确认弹窗如实告知损失范围**（`resetLossNote()`）：按数据来源分别说明。Trae 说明重置后会重新自动补齐历史逐条明细（以服务端实际保留为准）；WorkBuddy 说明「不等于原样恢复，早于平台保留窗口的部分取不回来」；QwenWork 说明「只能取回此刻页面渲染出的记录，已经翻页 / 滚动走掉的历史会永久丢失」。原先那句「重新采集一遍」读起来像是刷新一下就等于原样恢复，实际上是最容易让人误判的一种表述。
+- **重置本页数据**：清空当前平台的 `usage_sessions` 并刷新页面，采集流程会重新走一遍。对 Trae 来说，重置同时删除 `meta.traeHistoryBackfill` 与 `meta.traePrimarySync` 标记，重载后会重新通过逐条老接口补齐历史，再通过新版 `primary`/`detail` 接口同步 2026-12-11 起的明细（以服务端实际保留为准）；WorkBuddy 的页面默认请求范围约最近 7~30 天，早于该窗口的本地历史只能靠区间补拉或逐日重新积累；QwenWork 不声明 `rangeFields`，脚本不做接口补拉，重置后只能取回此刻页面渲染出的记录。因此重置前会先把当前记录整份备份到 `<平台存储键>_backup`，作为这一次重置的撤销点；确认弹窗按平台分别说明会丢什么，而不是笼统写一句「会重新采集」。备份只保留最近一次，写入失败即中止重置——没有撤销点的清空不能放行。备份、清空都 `await` 写入结果后才 reload，兼容会返回 Promise 的脚本管理器。
+  - **确认弹窗如实告知损失范围**（`resetLossNote()`）：按数据来源分别说明。Trae 说明重置后会重新自动补齐历史逐条明细与新版明细（以服务端实际保留为准）；WorkBuddy 说明「不等于原样恢复，早于平台保留窗口的部分取不回来」；QwenWork 说明「只能取回此刻页面渲染出的记录，已经翻页 / 滚动走掉的历史会永久丢失」。原先那句「重新采集一遍」读起来像是刷新一下就等于原样恢复，实际上是最容易让人误判的一种表述。
   - **恢复备份的合并规则是不覆盖**（`restoreBackup()`）：备份是重置那一刻的旧值，重置后重新采集到的同一会话可能已经是更新的一次消耗，回退成旧值等于用旧数据污染新数据。因此按记录 ID 去重，只补回当前没有的，已有的保留新值。
   - **合并后先按时间排序再套上限**：备份记录接在数组尾部，而分页会把更早的记录接在后面，追加顺序不等于时间顺序。不排序就 `slice(-maxSessions)` 的话，截断丢掉的可能正是刚补回来的新记录。截断真的发生时在结果提示里写明。
   - **不写 `meta.lastUpdate`**：那一栏展示的是「数据更新时间」，补回一批旧记录不构成数据变新了，改它等于让面板显示一个假的更新时间。
@@ -290,7 +294,7 @@ Tampermonkey 用户脚本，单文件、原生 JavaScript、无运行时依赖�
 
 ## 已知限制
 
-- Trae 依赖内部 API 路径（`/trae/api/v1/pay/`、`/trae/api/v2/pay/` 等），官方调整接口后需要同步更新。历史逐条明细自动补齐以老接口 `query_user_usage_group_by_session` 仍可返回全量历史为前提（2026-12-17 登录态实测成立：`2024-01-01 ~ 2026-12-17` 返回 200、688 条，含 2026-12-11 之后的记录）；`floorDay` 固定为 `2024-01-01`，更早的记录不在自动补齐范围。旧接口若未来下线/收紧，面板仍保留本地已采集记录并只做已有的增量/区间补拉。本地最多保留最近 5000 条，超过时按时间截断最旧记录。
+- Trae 依赖内部 API 路径（`/trae/api/v1/pay/`、`/trae/api/v2/pay/` 等），官方调整接口后需要同步更新。历史逐条明细自动补齐以老接口 `query_user_usage_group_by_session` 仍可返回旧历史为前提（2026-12-24 实测仍有 692 条、停在 2026-12-21）；新版明细以 `query_user_usage_primary` / `query_user_usage_detail` 为准（数据从 2026-12-11 起、单次窗口 ≤31 天，2026-12-24 实测 31 天可行、60 天返回 400/4001；分页用 `next_cursor`，`page_num:2` 返回 4001）。`traeDetailToRecord()` 当前以 `secondary_aggregation_id` 与旧 `session_id` 同源去重（已实测 12-11、12-21 记录 ID 一致）；若未来官方改 ID 方案需调整去重键。`floorDay` 固定为 `2024-01-01`，更早记录不在自动补齐范围。旧接口若未来下线/收紧，面板仍保留本地已采集记录并可按区间补拉旧数据、按新版接口同步近期数据。本地最多保留最近 5000 条，超过时按时间截断最旧记录。
 - WorkBuddy 依赖 `/billing/meter/get-user-request-usage` 的字段结构；该接口返回的 `input` 字段属于内部实现细节，若官方移除不影响脚本。
 - 对全局 `fetch` 和 `XMLHttpRequest` 做了 monkey-patch，若目标页面升级后依赖原始函数身份，可能需要调整。
 - QwenWork 的 DOM 提取依赖页面文本结构。2026-11 版用 `#usage-history-heading`、`role="tablist"` 的 aria-label 与「积分消耗」tab 定位，旧版「已使用」入口保留回退；若官方再次调整结构，提取逻辑需要同步更新。
@@ -303,5 +307,6 @@ Tampermonkey 用户脚本，单文件、原生 JavaScript、无运行时依赖�
 - **v1.14.1 的回归验证**：临时 jsdom harness 加载完整脚本、配 GM 存储 / 假时钟 / 假接口，跑了 15 项主断言与多项补充检查：已有记录更新落盘并重绘、WorkBuddy 产品回填、5000 条上限按时间截断、区间空洞触发补拉、跨午夜今日卡片归零、恢复 0 条后按钮消失、恢复写入失败保留备份、无效日历日期回落、null 记录跳过、部分字段不覆盖旧值、重复页不跳过后续新页、数字字符串业务码/时间戳、属性引号转义、pageSize 钳制后的总页数。真实登录页、ScriptCat 异步写入时序、QwenWork DOM 结构仍需线上复核。
 - **v1.15.0 的三平台改版验证**：用 Playwright + 本地 mock 页面跑了 5 组：Trae 新版 `data-testid` 挂载点与秒级请求体、WorkBuddy `plans-usage` v1 分页、WorkBuddy `credits-usage` v2 `nextPageToken` 分页、QwenWork 新版桌面/窄屏与「分类明细 → 原始流水」切换、旧版 QwenWork「已使用」页面。断言覆盖面板挂载父节点、实际请求体字段形态、记录数、总额与产品/使用端分布。真实登录页仍需人眼复核（尤其是新版页面的视觉对齐与 QwenWork 的视图切换）。
 - **v1.14.0 的 WorkBuddy 改版验证**：用 Playwright + 本地 mock 页面（`main.plans-usage` + 双 tab + 假 `/billing/` 接口）跑了 6 个场景：首屏无页面请求时主动取数、页面带 `appTypes` 时补拉剥离筛选、企业版 v2 pageToken 翻页、旧记录无产品字段不渲染产品节、新旧记录混合时给出未标注产品的日期范围、直连接口 500 时自动切 tab 兜底。断言覆盖请求体、请求头、产品分布金额、刷新按钮不 reload、存储条数与产品字段。
-- **v1.17.0 的 Trae 历史补齐验证**：登录态实测（真实账号）：修复前 v1.16.1 干净存储首屏只采到最近 1 条（1.86），缺 687 条历史；修复版自动分 14 页补齐 688 条（合计 11153.85、无重复、无 `user_input_preview` 落盘），二次打开只发 1 次单页增量请求；既有 1 条记录的存量存储也自动合并到 688 条。Playwright 本地 mock 10 项断言全部通过（3 页 120 条自动补齐、请求体 page_size=50 / page_num 1..3、补齐提示、私有字段、二次打开仅增量单页、第 2 页 500 不标完成且提示重试、恢复后补齐无重复、WorkBuddy 首屏采集冒烟）。`node --check` 通过。详见 [docs/COMPATIBILITY-2026-12-17.md](COMPATIBILITY-2026-12-17.md)。
+- **v1.17.1 的 Trae 最新记录与精度验证**：2026-12-24 登录态实测（真实账号）：旧逐条接口全量 692 条停在 2026-12-21 22:59:34；新版 `primary` + `detail` 含 12-23 的 3 条（1.8384 + 2.4416 + 4.8928 = 9.1728），且 12-21 的 4 条 `secondary_aggregation_id` 与旧 `session_id` 完全一致。已有 692 条存量注入修复版后自动新增 3 条 → 695 条唯一、合计 11200.6296、2026-12-18~24 区间 46.7756 显示 46.78、12-21 显示 37.60、无 `secondary_display_name`/私有字段落盘；二次打开仅增量仍 695；清空存储冷启动 9.6 秒补齐 692+3=695。Playwright 本地 mock 12/12 通过（37.60 精度、重叠不重复、新版 3 条合并 46.78、私有字段、31 天窗口/page_size=20、二次打开幂等、新版明细 500 保留旧历史并提示重试、恢复补齐），WorkBuddy 冒烟通过。`node --check` 通过。详见 [docs/COMPATIBILITY-2026-12-24.md](COMPATIBILITY-2026-12-24.md)。
+- **v1.17.0 的 Trae 历史补齐验证**：登录态实测（真实账号）：修复前 v1.16.1 干净存储首屏只采到最近 1 条（1.86），缺 687 条历史；修复版自动分 14 页补齐 688 条（合计 11153.85、无重复、无 `user_input_preview` 落盘），二次打开只发 1 次单页增量请求；既有 1 条记录的存量存储也自动合并到 688 条。Playwright 本地 mock 10 项断言全部通过（3 页 120 条自动补齐、请求体 page_size=50 / page_num 1..3、补齐提示、私有字段、二次打开仅增量单页、第 2 页 500 不标完成且提示重试、恢复后补齐无重复、WorkBuddy 首屏采集冒烟）。`node --check` 通过。详见 [docs/COMPATIBILITY-2026-12-17.md](docs/COMPATIBILITY-2026-12-17.md)。
 - 回归时的三条恒等式不变：总积分 = 各模型之和、区间内（或近 7 天）= 趋势柱之和、今日 = 趋势图末柱；选中区间后再加上「区间卡片 = 各模型之和」一条。
